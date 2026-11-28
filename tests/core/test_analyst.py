@@ -34,5 +34,5 @@ def test_analyst_preserves_zero_predicted_value() -> None:
 
     text = AnalystAgent().analyze(task, summary)
 
-    assert "max_displacement 为 0 mm" in text
-    assert "未配置参考验收" in text
+    assert "max_displacement = 0 mm" in text
+    assert "缺少适用的参考解或阈值" in text

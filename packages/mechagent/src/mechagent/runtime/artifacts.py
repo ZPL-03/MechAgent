@@ -1,14 +1,40 @@
-"""本地内容寻址对象存储和完整性校验。"""
+"""内容寻址对象存储及完整性校验。"""
 
 from __future__ import annotations
 
 import hashlib
+import io
 import math
 import os
 import shutil
-import tempfile
+import stat
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import IO, TYPE_CHECKING, Any, Literal
+
+from mechagent.core.paths import atomic_output_path, is_link_stat
+from mechagent.evidence import sha256
+
+if TYPE_CHECKING:
+    from mechagent.config import StudioStorageSettings
+
+ArtifactIntegrity = Literal["valid", "missing", "invalid"]
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+class ArtifactTransferError(RuntimeError):
+    """对象存储未能完成访问或传输。"""
+
+
+class ArtifactPruneError(ArtifactTransferError):
+    """删除被中断，记录后端已确认的对象摘要。"""
+
+    def __init__(self, digest: str, deleted: list[str]) -> None:
+        self.digest = digest
+        self.deleted = tuple(deleted)
+        super().__init__(f"对象回收中断：{digest}；已删除 {len(deleted)} 个对象。")
 
 
 class ArtifactStore:
@@ -21,49 +47,30 @@ class ArtifactStore:
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
         self.objects = self.root / "objects"
-        self.objects.mkdir(parents=True, exist_ok=True)
 
     def put_file(self, source: Path) -> str:
         if not source.is_file():
             raise FileNotFoundError(source)
-        digest = _sha256_file(source)
+        digest = sha256(source)
         destination = self.path_for(digest)
-        if destination.is_file() and _sha256_file(destination) == digest:
+        if destination.is_file() and sha256(destination) == digest:
             return digest
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
-        )
-        os.close(descriptor)
-        temporary = Path(temporary_name)
-        try:
+        with atomic_output_path(destination) as temporary:
             shutil.copyfile(source, temporary)
-            if _sha256_file(temporary) != digest:
+            if sha256(temporary) != digest:
                 raise ValueError("对象写入后完整性校验失败。")
-            os.replace(temporary, destination)
-        finally:
-            temporary.unlink(missing_ok=True)
         return digest
 
     def put_bytes(self, content: bytes) -> str:
         digest = hashlib.sha256(content).hexdigest()
         destination = self.path_for(digest)
-        if destination.is_file() and _sha256_file(destination) == digest:
+        if destination.is_file() and sha256(destination) == digest:
             return digest
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
-        )
-        os.close(descriptor)
-        temporary = Path(temporary_name)
-        try:
+        with atomic_output_path(destination) as temporary:
             temporary.write_bytes(content)
-            if _sha256_file(temporary) != digest:
+            if sha256(temporary) != digest:
                 raise ValueError("对象写入后完整性校验失败。")
-            os.replace(temporary, destination)
-            return digest
-        finally:
-            temporary.unlink(missing_ok=True)
+        return digest
 
     def path_for(self, digest: str) -> Path:
         _validate_digest(digest)
@@ -71,30 +78,31 @@ class ArtifactStore:
 
     def get_file(self, digest: str, destination: Path) -> Path:
         source = self.path_for(digest)
-        if not source.is_file() or _sha256_file(source) != digest:
+        if not source.is_file() or sha256(source) != digest:
             raise ValueError("对象缺失或完整性校验失败。")
         destination = destination.resolve()
         if destination == source:
             # 对象存储是不可变的；目标已经是对象本身时不能执行移动。
             return source
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
-        )
-        os.close(descriptor)
-        temporary = Path(temporary_name)
-        try:
+        with atomic_output_path(destination) as temporary:
             shutil.copyfile(source, temporary)
-            if _sha256_file(temporary) != digest:
+            if sha256(temporary) != digest:
                 raise ValueError("对象恢复后完整性校验失败。")
-            os.replace(temporary, destination)
-            return destination
-        finally:
-            temporary.unlink(missing_ok=True)
+        return destination
+
+    def check_integrity(self, digest: str) -> ArtifactIntegrity:
+        """区分摘要匹配、对象缺失和内容不匹配。"""
+
+        path = self.path_for(digest)
+        if not path.is_file():
+            return "missing"
+        try:
+            return "valid" if sha256(path) == digest else "invalid"
+        except FileNotFoundError:
+            return "missing"
 
     def verify(self, digest: str) -> bool:
-        path = self.path_for(digest)
-        return path.is_file() and _sha256_file(path) == digest
+        return self.check_integrity(digest) == "valid"
 
     def prune_unreferenced(
         self,
@@ -102,6 +110,7 @@ class ArtifactStore:
         *,
         older_than: float,
         apply: bool = False,
+        required_references: set[str] | None = None,
     ) -> list[str]:
         """列出或删除早于阈值且没有数据库引用的对象。
 
@@ -110,36 +119,61 @@ class ArtifactStore:
         """
 
         cutoff = _validate_prune_time(older_than)
-        normalized = _normalized_references(referenced)
-        candidates: list[str] = []
-        if not self.objects.is_dir():
-            return candidates
-        paths = list(self.objects.rglob("*"))
-        for path in paths:
-            if path.is_symlink() or not path.is_file():
+        missing = _normalized_references(required_references or set())
+        protected = _normalized_references(referenced) | missing
+        candidates: dict[str, tuple[Path, os.stat_result]] = {}
+        shards = self.objects.iterdir() if _retention_directory(self.objects) else ()
+        for shard in shards:
+            if len(shard.name) != 2 or not set(shard.name) <= _HEX_DIGITS:
                 continue
-            relative = path.relative_to(self.objects)
-            if len(relative.parts) != 2:
+            if not _retention_directory(shard):
                 continue
-            digest = "".join(relative.parts)
-            if not _is_digest(digest) or digest in normalized:
-                continue
-            if path.stat().st_mtime >= cutoff:
-                continue
-            candidates.append(digest)
-            if apply:
+            for path in shard.iterdir():
+                digest = _sharded_digest(f"{shard.name}/{path.name}")
+                if digest is None or (digest in protected and digest not in missing):
+                    continue
+                info = path.lstat()
+                if is_link_stat(info) or not stat.S_ISREG(info.st_mode):
+                    continue
+                if digest in missing:
+                    missing.remove(digest)
+                elif info.st_mtime < cutoff:
+                    candidates[digest] = path, info
+        _require_complete_inventory(missing)
+        ordered = sorted(candidates)
+        if not apply:
+            return ordered
+
+        deleted: list[str] = []
+        for digest in ordered:
+            path, scanned = candidates[digest]
+            try:
+                if not _retention_directory(self.objects) or not _retention_directory(path.parent):
+                    raise ValueError("回收目录已变化。")
+                current = path.lstat()
+                # 并发读取可改变访问时间；只比较文件身份、长度和修改时间。
+                if (
+                    is_link_stat(current)
+                    or not stat.S_ISREG(current.st_mode)
+                    or not os.path.samestat(scanned, current)
+                    or (scanned.st_mtime_ns, scanned.st_size)
+                    != (current.st_mtime_ns, current.st_size)
+                ):
+                    raise ValueError("待回收对象已变化。")
                 path.unlink()
-                _remove_empty_parent(path.parent, self.objects)
-        return sorted(candidates)
+            except (OSError, ValueError) as exc:
+                raise ArtifactPruneError(digest, deleted) from exc
+            deleted.append(digest)
+        return deleted
 
 
 def _validate_digest(value: str) -> None:
-    if len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
+    if not _is_digest(value):
         raise ValueError("对象摘要必须是 64 位小写 SHA-256。")
 
 
 def _is_digest(value: str) -> bool:
-    return len(value) == 64 and not any(char not in "0123456789abcdef" for char in value)
+    return len(value) == 64 and set(value) <= _HEX_DIGITS
 
 
 def _normalized_references(referenced: set[str]) -> set[str]:
@@ -150,6 +184,13 @@ def _normalized_references(referenced: set[str]) -> set[str]:
     return normalized
 
 
+def _require_complete_inventory(missing: set[str]) -> None:
+    if missing:
+        raise ArtifactTransferError(
+            f"对象存储缺少 {len(missing)} 个作业引用对象，拒绝回收；缺失示例：{min(missing)}。"
+        )
+
+
 def _validate_prune_time(value: float) -> float:
     cutoff = float(value)
     if not math.isfinite(cutoff) or cutoff < 0:
@@ -157,30 +198,36 @@ def _validate_prune_time(value: float) -> float:
     return cutoff
 
 
-def _remove_empty_parent(path: Path, root: Path) -> None:
-    current = path
-    while current != root and current.is_dir():
-        try:
-            current.rmdir()
-        except OSError:
-            break
-        current = current.parent
+def _sharded_digest(relative: str) -> str | None:
+    """只识别当前对象存储的两级 SHA-256 路径。"""
+
+    shard, _, suffix = relative.partition("/")
+    digest = shard + suffix
+    return digest if len(shard) == 2 and len(suffix) == 62 and _is_digest(digest) else None
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _retention_directory(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if is_link_stat(info):
+        raise ValueError(f"对象回收目录包含符号链接或重解析点：{path}")
+    return stat.S_ISDIR(info.st_mode)
+
+
+def _s3_last_modified(value: object) -> float:
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ArtifactTransferError("S3 对象清单缺少有效的 LastModified。")
+    return value.timestamp()
 
 
 class S3ArtifactStore:
     """S3 兼容对象存储实现，保持与 ``ArtifactStore`` 相同的最小契约。
 
-    生产部署通过 boto3 注入客户端或安装 ``mechagent[s3]``。对象键只由
-    前缀和摘要组成；上传后同时校验对象 metadata 与下载内容的 SHA-256，恢复时
-    下载到临时文件并在原子替换前复核。凭据由 boto3 标准链提供，不从配置或日志读取。
+    对象键由前缀和摘要组成。一次 GetObject 响应提供元数据和待校验的内容；
+    恢复时将同一字节流写入暂存文件，通过校验后原子发布。生产客户端使用
+    ``mechagent[s3]`` 和 boto3 标准凭据链。
     """
 
     def __init__(
@@ -211,13 +258,13 @@ class S3ArtifactStore:
             client = boto3.client("s3", **client_kwargs)
         self.client = client
 
+    @property
+    def _object_prefix(self) -> str:
+        return f"{self.prefix}/objects/" if self.prefix else "objects/"
+
     def _key(self, digest: str) -> str:
         _validate_digest(digest)
-        return (
-            f"{self.prefix}/objects/{digest[:2]}/{digest[2:]}"
-            if self.prefix
-            else (f"objects/{digest[:2]}/{digest[2:]}")
-        )
+        return f"{self._object_prefix}{digest[:2]}/{digest[2:]}"
 
     def path_for(self, digest: str) -> str:
         return f"s3://{self.bucket}/{self._key(digest)}"
@@ -225,87 +272,140 @@ class S3ArtifactStore:
     def put_file(self, source: Path) -> str:
         if not source.is_file():
             raise FileNotFoundError(source)
-        digest = _sha256_file(source)
-        key = self._key(digest)
-        if self._existing_object_is_valid(digest, key):
-            return digest
-        self.client.upload_file(
-            str(source),
-            self.bucket,
-            key,
-            ExtraArgs={"Metadata": {"sha256": digest}},
-        )
-        head = self.client.head_object(Bucket=self.bucket, Key=key)
-        if str(head.get("Metadata", {}).get("sha256", "")) != digest:
-            raise ValueError("S3 对象写入后完整性校验失败。")
-        if not self.verify(digest):
-            raise ValueError("S3 对象写入后内容校验失败。")
-        return digest
+        return self._put(sha256(source), source)
 
     def put_bytes(self, content: bytes) -> str:
-        import io
+        return self._put(hashlib.sha256(content).hexdigest(), content)
 
-        digest = hashlib.sha256(content).hexdigest()
+    def _put(self, digest: str, source: Path | bytes) -> str:
         key = self._key(digest)
-        if self._existing_object_is_valid(digest, key):
+        if self._read_object(digest, confirm_missing_for_write=True) == "valid":
             return digest
-        self.client.upload_fileobj(
-            io.BytesIO(content),
-            self.bucket,
-            key,
-            ExtraArgs={"Metadata": {"sha256": digest}},
-        )
-        head = self.client.head_object(Bucket=self.bucket, Key=key)
-        if str(head.get("Metadata", {}).get("sha256", "")) != digest:
-            raise ValueError("S3 对象写入后完整性校验失败。")
+        options = {"Metadata": {"sha256": digest}}
+        try:
+            if isinstance(source, Path):
+                self.client.upload_file(str(source), self.bucket, key, ExtraArgs=options)
+            else:
+                self.client.upload_fileobj(io.BytesIO(source), self.bucket, key, ExtraArgs=options)
+        except Exception as exc:
+            raise ArtifactTransferError("S3 对象写入请求失败。") from exc
         if not self.verify(digest):
             raise ValueError("S3 对象写入后内容校验失败。")
         return digest
 
-    def _existing_object_is_valid(self, digest: str, key: str) -> bool:
-        head_object = getattr(self.client, "head_object", None)
-        if not callable(head_object):
-            return False
+    def _read_object(
+        self,
+        digest: str,
+        output: IO[bytes] | None = None,
+        *,
+        confirm_missing_for_write: bool = False,
+    ) -> ArtifactIntegrity:
+        """读取对象、校验响应内容，并在提供输出流时写入同一批字节。"""
+
+        key = self._key(digest)
         try:
-            head = head_object(Bucket=self.bucket, Key=key)
-        except Exception as exc:  # boto3 uses provider-specific not-found exceptions
-            if isinstance(exc, KeyError) or _is_missing_object_error(exc):
-                return False
-            raise
-        return str(head.get("Metadata", {}).get("sha256", "")) == digest and self.verify(digest)
+            response = self.client.get_object(Bucket=self.bucket, Key=key)
+        except Exception as exc:
+            code = _s3_error_code(exc)
+            if code in {"404", "NoSuchKey"} or (
+                confirm_missing_for_write and code == "AccessDenied" and self._empty_key_prefix(key)
+            ):
+                return "missing"
+            raise ArtifactTransferError("S3 对象读取请求失败。") from exc
+        checksum = hashlib.sha256()
+        total = 0
+        with closing(response["Body"]) as stream:
+            metadata = response.get("Metadata", {})
+            length = response.get("ContentLength")
+            if metadata.get("sha256") != digest or type(length) is not int or length < 0:
+                return "invalid"
+            while True:
+                try:
+                    chunk = stream.read(1024 * 1024)
+                except Exception as exc:
+                    raise ArtifactTransferError("S3 对象数据传输中断。") from exc
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > length:
+                    return "invalid"
+                checksum.update(chunk)
+                if output is not None:
+                    output.write(chunk)
+        return "valid" if total == length and checksum.hexdigest() == digest else "invalid"
+
+    def _empty_key_prefix(self, key: str) -> bool:
+        """用已授权的精确前缀列举区分写入前的缺失键与拒绝访问。"""
+
+        # 缺少无条件 ListBucket 权限时，S3 可用同一个 AccessDenied 表示这两种情况。
+        try:
+            page = self.client.list_objects_v2(Bucket=self.bucket, Prefix=key, MaxKeys=1)
+        except Exception as exc:
+            raise ArtifactTransferError("S3 无法确认待写对象不存在：精确键列举失败。") from exc
+        if not isinstance(page, dict):
+            return False
+        count = page.get("KeyCount", 0)
+        return (
+            page.get("Prefix") == key
+            and page.get("IsTruncated") is False
+            and not page.get("NextContinuationToken")
+            and type(count) is int
+            and count == 0
+            and page.get("Contents", []) == []
+            and page.get("CommonPrefixes", []) == []
+        )
+
+    def check_integrity(self, digest: str) -> ArtifactIntegrity:
+        """区分摘要匹配、对象缺失和内容不匹配；访问故障以异常报告。"""
+
+        return self._read_object(digest)
 
     def verify(self, digest: str) -> bool:
-        try:
-            head = self.client.head_object(Bucket=self.bucket, Key=self._key(digest))
-        except Exception as exc:
-            if _is_missing_object_error(exc):
-                return False
-            raise
-        if str(head.get("Metadata", {}).get("sha256", "")) != digest:
-            return False
-        with tempfile.TemporaryDirectory(prefix="mechagent-s3-verify-") as temporary_dir:
-            temporary = Path(temporary_dir) / "object"
-            self.client.download_file(self.bucket, self._key(digest), str(temporary))
-            return _sha256_file(temporary) == digest
+        return self.check_integrity(digest) == "valid"
 
     def get_file(self, digest: str, destination: Path) -> Path:
-        if not self.verify(digest):
-            raise ValueError("S3 对象缺失或完整性校验失败。")
+        _validate_digest(digest)
         destination = destination.resolve()
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent
-        )
-        os.close(descriptor)
-        temporary = Path(temporary_name)
-        try:
-            self.client.download_file(self.bucket, self._key(digest), str(temporary))
-            if _sha256_file(temporary) != digest:
-                raise ValueError("S3 对象恢复后完整性校验失败。")
-            os.replace(temporary, destination)
-        finally:
-            temporary.unlink(missing_ok=True)
+        with atomic_output_path(destination) as temporary:
+            with temporary.open("wb") as output:
+                integrity = self._read_object(digest, output)
+            if integrity == "missing":
+                raise ValueError("S3 对象缺失。")
+            if integrity != "valid":
+                raise ValueError("S3 对象完整性校验失败。")
         return destination
+
+    def iter_objects(self) -> Iterator[dict[str, Any]]:
+        """按页读取本对象范围，拒绝缺失或重复的分页令牌。"""
+
+        object_prefix = self._object_prefix
+        continuation: str | None = None
+        seen: set[str] = set()
+        while True:
+            kwargs: dict[str, Any] = {"Bucket": self.bucket, "Prefix": object_prefix}
+            if continuation is not None:
+                kwargs["ContinuationToken"] = continuation
+            try:
+                page = self.client.list_objects_v2(**kwargs)
+            except Exception as exc:
+                raise ArtifactTransferError("S3 对象清单读取失败。") from exc
+            if not isinstance(page, dict) or type(page.get("IsTruncated")) is not bool:
+                raise ArtifactTransferError("S3 对象清单缺少有效的分页状态。")
+            contents = page.get("Contents", [])
+            if not isinstance(contents, list):
+                raise ArtifactTransferError("S3 对象清单的内容格式无效。")
+            for item in contents:
+                if not isinstance(item, dict) or not isinstance(item.get("Key"), str):
+                    raise ArtifactTransferError("S3 对象清单缺少有效的对象键。")
+                if item["Key"].startswith(object_prefix):
+                    yield item
+            if not page.get("IsTruncated"):
+                break
+            token = page.get("NextContinuationToken")
+            if not isinstance(token, str) or not token or token in seen:
+                raise ArtifactTransferError("S3 对象清单的分页令牌缺失或重复。")
+            seen.add(token)
+            continuation = token
 
     def prune_unreferenced(
         self,
@@ -313,6 +413,7 @@ class S3ArtifactStore:
         *,
         older_than: float,
         apply: bool = False,
+        required_references: set[str] | None = None,
     ) -> list[str]:
         """列出或删除早于阈值且没有数据库引用的 S3 对象。
 
@@ -321,40 +422,40 @@ class S3ArtifactStore:
         """
 
         cutoff = _validate_prune_time(older_than)
-        normalized = _normalized_references(referenced)
-        object_prefix = f"{self.prefix}/objects/" if self.prefix else "objects/"
-        candidates: list[str] = []
-        continuation: str | None = None
-        while True:
-            kwargs: dict[str, Any] = {"Bucket": self.bucket, "Prefix": object_prefix}
-            if continuation:
-                kwargs["ContinuationToken"] = continuation
-            page = self.client.list_objects_v2(**kwargs)
-            for item in page.get("Contents", []) or []:
-                key = str(item.get("Key", ""))
-                relative = key.removeprefix(object_prefix)
-                parts = relative.split("/")
-                digest = "".join(parts) if len(parts) == 2 else ""
-                if not _is_digest(digest) or digest in normalized:
-                    continue
-                modified = item.get("LastModified")
-                if modified is None or float(modified.timestamp()) >= cutoff:
-                    continue
-                candidates.append(digest)
-                if apply:
-                    self.client.delete_object(Bucket=self.bucket, Key=key)
-            if not page.get("IsTruncated"):
-                break
-            continuation = str(page.get("NextContinuationToken", ""))
-            if not continuation:
-                raise RuntimeError("S3 对象列表缺少 NextContinuationToken。")
-        return sorted(candidates)
+        missing = _normalized_references(required_references or set())
+        protected = _normalized_references(referenced) | missing
+        prefix_length = len(self._object_prefix)
+        candidates: set[str] = set()
+        # 列表遍历和候选校验必须全部结束，才能开始删除。
+        for item in self.iter_objects():
+            digest = _sharded_digest(item["Key"][prefix_length:])
+            if digest is None:
+                continue
+            missing.discard(digest)
+            if digest not in protected and _s3_last_modified(item.get("LastModified")) < cutoff:
+                candidates.add(digest)
+
+        _require_complete_inventory(missing)
+        ordered = sorted(candidates)
+        if not apply:
+            return ordered
+        deleted: list[str] = []
+        for digest in ordered:
+            try:
+                self.client.delete_object(Bucket=self.bucket, Key=self._key(digest))
+            except Exception as exc:
+                raise ArtifactPruneError(digest, deleted) from exc
+            deleted.append(digest)
+        return deleted
 
 
-def _is_missing_object_error(error: Exception) -> bool:
-    response = getattr(error, "response", {}) or {}
-    code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
-    return str(code) in {"404", "NoSuchKey"}
+def _s3_error_code(error: Exception) -> str | None:
+    """只读取结构化错误码；调用者不依赖服务端诊断文案。"""
+
+    response = getattr(error, "response", None)
+    details = response.get("Error") if isinstance(response, dict) else None
+    code = details.get("Code") if isinstance(details, dict) else None
+    return str(code) if code else None
 
 
 def create_artifact_store(
@@ -380,3 +481,18 @@ def create_artifact_store(
             region_name=region_name,
         )
     raise ValueError(f"不支持的对象存储后端：{backend}")
+
+
+def create_studio_artifact_store(
+    settings: StudioStorageSettings,
+) -> ArtifactStore | S3ArtifactStore:
+    """按 Studio 配置打开作业引用所使用的对象存储。"""
+
+    return create_artifact_store(
+        settings.artifact_backend,
+        root=settings.artifact_root or settings.database.resolve().parent / "objects",
+        bucket=settings.artifact_s3_bucket,
+        prefix=settings.artifact_s3_prefix,
+        endpoint_url=settings.artifact_s3_endpoint_url,
+        region_name=settings.artifact_s3_region,
+    )

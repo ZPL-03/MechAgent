@@ -1,17 +1,101 @@
 from __future__ import annotations
 
+import math
+from typing import Any
+
 import pytest
 
 from mechagent.core.compare import (
     ComparisonTolerance,
+    FieldErrorTolerance,
     compare_backend_results,
     compare_backend_step_fields,
+    compare_support_reactions,
     derive_comparison_fields,
     evaluate_reaction_balance,
 )
 from mechagent.core.models import GeometrySpec, GeometryType
 from mechagent.core.results import compute_mesh_digest
 from mechagent.core.validation import tc01_model_params, tc02_model_params, tc03_model_params
+
+
+def _reaction_field(values: dict[str, list[float]]) -> dict[str, Any]:
+    return {"location": "node", "unit": "N", "components": ["RF1", "RF2", "RF3"], "values": values}
+
+
+def test_support_reaction_comparison_detects_canceling_local_differences() -> None:
+    left = _reaction_field({"1": [-60, 20, 10], "2": [-40, -20, -10]})
+    right = _reaction_field({"2": [-50, -23, 500], "1": [-50, 23, -500]})
+    report = compare_support_reactions(
+        left,
+        right,
+        nodes={1: (0, 0, 0), 2: (0, 5, 0)},
+        constrained={(1, 1), (1, 2), (2, 1), (2, 2)},
+        tolerance=FieldErrorTolerance(absolute=0.005, relative=0.01),
+    )
+    assert report.status == "failed"
+    assert report.expected_dofs == report.compared_dofs == report.exceeded_dofs == 4
+    assert report.left_coverage == report.right_coverage == 1
+    assert report.max_difference is not None
+    assert report.max_difference.node == 1
+    assert report.max_difference.position_mm == (0, 0, 0)
+    assert report.max_difference.dof == 1
+    assert report.max_difference.absolute_error_n == 10
+
+
+def test_support_reaction_comparison_applies_both_tolerances_per_component() -> None:
+    def compare(a: list[float], b: list[float]) -> str:
+        return compare_support_reactions(
+            _reaction_field({"2": a}),
+            _reaction_field({"2": b}),
+            nodes={2: (0, 5, 0)},
+            constrained={(2, 1), (2, 2)},
+            tolerance=FieldErrorTolerance(absolute=0.005, relative=0.01),
+        ).status
+
+    assert compare([-100, 0, 0], [-100.9, 0.004, 100]) == "passed"
+    assert compare([-100, 0, 0], [-100.9, 0.006, 100]) == "failed"
+
+
+@pytest.mark.parametrize(
+    ("right", "coverage", "issue"),
+    [
+        (None, 0.0, "missing_reaction_force_field"),
+        (
+            _reaction_field({"1": [0.0, math.nan, 0.0]}),
+            0.5,
+            "missing_or_invalid_reaction_components",
+        ),
+        (_reaction_field({"2": [0.0, 0.0, 0.0]}), 0.0, "missing_or_invalid_reaction_components"),
+        (
+            {**_reaction_field({"1": [0.0, 0.0, 0.0]}), "unit": "kN"},
+            0.0,
+            "invalid_nodal_reaction_semantics",
+        ),
+        (
+            {**_reaction_field({"1": [0.0, 0.0, 0.0]}), "components": ["RF2", "RF1", "RF3"]},
+            0.0,
+            "invalid_nodal_reaction_semantics",
+        ),
+    ],
+)
+def test_support_reaction_comparison_never_fills_missing_values_with_zero(
+    right: dict[str, Any] | None, coverage: float, issue: str
+) -> None:
+    report = compare_support_reactions(
+        _reaction_field({"1": [0, 0, 0]}),
+        right,
+        nodes={1: (0, 0, 0)},
+        constrained={(1, 1), (1, 2)},
+        tolerance=FieldErrorTolerance(absolute=0.005, relative=0.01),
+    )
+    assert report.status == "unverified"
+    assert report.expected_dofs == 2
+    assert report.compared_dofs == 2 * coverage
+    assert report.left_coverage == 1
+    assert report.right_coverage == coverage
+    assert report.right_issue == issue
+    assert report.reason == "incomplete_support_reaction_coverage"
 
 
 def test_backend_comparison_rejects_case_fingerprint_mismatch() -> None:
@@ -345,46 +429,50 @@ def test_backend_comparison_rejects_ambiguous_coordinate_alignment() -> None:
     assert result.field_results["u"].reason == "coordinate_alignment_unavailable"
 
 
-def test_backend_comparison_reconstructs_beam_centerline_from_raw_vectors() -> None:
+@pytest.mark.parametrize("swap", [False, True])
+def test_backend_comparison_reconstructs_beam_centerline_from_either_side(swap: bool) -> None:
+    expanded = {
+        "nodes": {
+            "101": [0.0, 0.0, -1.0],
+            "102": [0.0, 0.0, 1.0],
+            "201": [20.0, 0.0, -1.0],
+            "202": [20.0, 0.0, 1.0],
+        },
+        "fields": {
+            "displacement": {
+                "values": {
+                    "101": [0.0, -0.1, -0.02],
+                    "102": [0.0, -0.1, 0.02],
+                    "201": [0.0, -1.0, -0.02],
+                    "202": [0.0, -1.0, 0.02],
+                }
+            }
+        },
+        "requested_fields": {
+            "displacement": {
+                "location": "node",
+                "selector": "magnitude",
+                "values": {"101": 0.10198, "102": 0.10198, "201": 1.0002, "202": 1.0002},
+            }
+        },
+    }
+    line = {
+        "nodes": {"1": [0.0, 0.0, 0.0], "2": [20.0, 0.0, 0.0]},
+        "fields": {"displacement": {"values": {"1": [0.0, -0.1, 0.0], "2": [0.0, -1.0, 0.0]}}},
+        "requested_fields": {
+            "displacement": {
+                "location": "node",
+                "selector": "magnitude",
+                "values": {"1": 0.1, "2": 1.0},
+            }
+        },
+    }
+    left, right = (line, expanded) if swap else (expanded, line)
     result = compare_backend_results(
-        {
-            "nodes": {
-                "101": [0.0, 0.0, -1.0],
-                "102": [0.0, 0.0, 1.0],
-                "201": [20.0, 0.0, -1.0],
-                "202": [20.0, 0.0, 1.0],
-            },
-            "fields": {
-                "displacement": {
-                    "values": {
-                        "101": [0.0, -0.1, -0.02],
-                        "102": [0.0, -0.1, 0.02],
-                        "201": [0.0, -1.0, -0.02],
-                        "202": [0.0, -1.0, 0.02],
-                    }
-                }
-            },
-            "requested_fields": {
-                "displacement": {
-                    "location": "node",
-                    "selector": "magnitude",
-                    "values": {"101": 0.10198, "102": 0.10198, "201": 1.0002, "202": 1.0002},
-                }
-            },
-        },
-        {
-            "nodes": {"1": [0.0, 0.0, 0.0], "2": [20.0, 0.0, 0.0]},
-            "fields": {"displacement": {"values": {"1": [0.0, -0.1, 0.0], "2": [0.0, -1.0, 0.0]}}},
-            "requested_fields": {
-                "displacement": {
-                    "location": "node",
-                    "selector": "magnitude",
-                    "values": {"1": 0.1, "2": 1.0},
-                }
-            },
-        },
-        left_backend="calculix",
-        right_backend="abaqus",
+        left,
+        right,
+        left_backend="abaqus" if swap else "calculix",
+        right_backend="calculix" if swap else "abaqus",
         tolerance=ComparisonTolerance(relative=1.0e-3, absolute=1.0e-9),
     )
 
@@ -531,7 +619,7 @@ def test_backend_comparison_keeps_raw_element_fields_unverified_on_ambiguous_cen
     assert result.field_results["volume"].reason == "coordinate_alignment_unavailable"
 
 
-def test_backend_comparison_aligns_exact_integration_points_with_mesh_digest() -> None:
+def test_backend_comparison_does_not_use_labels_as_point_alignment_evidence() -> None:
     mesh = {
         "nodes": {"1": [0.0, 0.0, 0.0], "2": [1.0, 0.0, 0.0]},
         "elements": {"10": ["1", "2"]},
@@ -567,8 +655,8 @@ def test_backend_comparison_aligns_exact_integration_points_with_mesh_digest() -
         tolerance=ComparisonTolerance(relative=1.0e-3, absolute=1.0e-3),
     )
 
-    assert result.status == "passed"
-    assert result.alignment == {"stress": "integration-point-key"}
+    assert result.status == "unverified"
+    assert not result.compared_fields
 
 
 def test_backend_comparison_keeps_integration_points_unverified_without_mesh_digest() -> None:
@@ -1167,3 +1255,76 @@ def test_multistep_comparison_does_not_fallback_from_explicit_empty_frames() -> 
     assert result.status == "failed"
     assert result.reason == "结果帧契约无效。"
     assert result.invalid_records == ["id:step-1:frames 不能为空"]
+
+
+@pytest.mark.parametrize("mismatch", ["displacement", "time"])
+def test_multistep_beam_comparison_uses_the_paired_native_frame(mismatch: str) -> None:
+    def result(expanded: bool) -> dict[str, Any]:
+        nodes = (
+            {
+                "11": [0.0, -1.0, 0.0],
+                "12": [0.0, 1.0, 0.0],
+                "21": [100.0, -1.0, 0.0],
+                "22": [100.0, 1.0, 0.0],
+            }
+            if expanded
+            else {"1": [0.0, 0.0, 0.0], "2": [100.0, 0.0, 0.0]}
+        )
+        history = []
+        steps = []
+        for index, value in ((1, 1.0), (2, 2.0)):
+            first = index == 1 and expanded
+            factor = 0.2 if first and mismatch == "displacement" else 0.0
+            time = index + 0.1 if first and mismatch == "time" else float(index)
+            vectors = {
+                label: [y * 0.03, (value + factor) * (1 + x / 100.0), 0.0]
+                for label, (x, y, _) in nodes.items()
+            }
+            history.append(
+                {"step_index": index, "frame_index": 1, "displacement": {"values": vectors}}
+            )
+            steps.append(
+                {
+                    "step_id": f"step-{index}",
+                    "sequence": index,
+                    "step_index": index,
+                    "frames": [
+                        {
+                            "frame_index": 1,
+                            "frame_role": "solution",
+                            "total_time": time,
+                            "fields": {
+                                "displacement": {
+                                    "location": "node",
+                                    "unit": "mm",
+                                    "selector": "magnitude",
+                                    "values": {
+                                        label: math.hypot(*v) for label, v in vectors.items()
+                                    },
+                                }
+                            },
+                        }
+                    ],
+                }
+            )
+        return {
+            "nodes": nodes,
+            "fields": {"displacement": history[-1]["displacement"]},
+            "step_results": steps,
+            "field_history": history,
+        }
+
+    comparison = compare_backend_step_fields(
+        result(False),
+        result(True),
+        left_backend="abaqus",
+        right_backend="calculix",
+        field_source="requested_fields",
+        field_names=frozenset({"displacement"}),
+    )
+    assert comparison.status == "failed"
+    assert [item.comparison.status for item in comparison.steps] == ["failed", "passed"]
+    if mismatch == "time":
+        assert comparison.steps[0].comparison.differences[0]["reason"] == "frame_time_mismatch"
+    else:
+        assert comparison.steps[0].comparison.max_absolute_error == pytest.approx(0.4)

@@ -4,11 +4,21 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Annotated, Any, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from mechagent.core.models.geometry import (
+    CAD_TETRAHEDRA,
+    STRUCTURED_HEXAHEDRA,
     AnalysisType,
     BCType,
     ElementType,
@@ -141,20 +151,47 @@ class MaterialSpec(BaseModel):
         return self
 
 
+_TopologyID = Annotated[str, Field(min_length=1, max_length=128)]
+
+
+class CADPartitionSpec(BaseModel):
+    """按 CAD 实体分配材料，按共享 CAD 面声明共节点连接。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    materials: dict[_TopologyID, MaterialSpec | None] = Field(min_length=2, max_length=4096)
+    shared_face_ids: list[_TopologyID] = Field(min_length=1, max_length=4096)
+
+    @field_validator("shared_face_ids")
+    @classmethod
+    def _unique_faces(cls, ids: list[str]) -> list[str]:
+        if len(set(ids)) != len(ids):
+            raise ValueError("CAD 分区共享面 ID 必须唯一。")
+        return sorted(ids)
+
+    def materials_by_part(self, default: MaterialSpec) -> dict[str, MaterialSpec]:
+        """空值是对模型主材料的显式引用。"""
+
+        return {
+            part: default if material is None else material
+            for part, material in sorted(self.materials.items())
+        }
+
+
 class LoadSpec(BaseModel):
     """载荷参数。
 
     Args:
         type: 载荷类型。
-        magnitude: 载荷幅值，单位按载荷类型解释。
+        magnitude: 载荷幅值，单位按载荷类型解释。面法向压力为正时指向材料。
         region: 载荷作用区域。
-        direction: 三维方向向量。
+        direction: 全局方向向量。`normal_pressure` 从网格外法线定向，省略方向。
 
     Returns:
         LoadSpec: 经过校验的载荷参数。
 
     Raises:
-        pydantic.ValidationError: 当方向向量长度不是 3 时抛出。
+        pydantic.ValidationError: 当载荷幅值或方向不符合所选类型时抛出。
 
     Example:
         >>> LoadSpec(type="force", magnitude=1000, region="tip", direction=[0, -1, 0])
@@ -166,7 +203,7 @@ class LoadSpec(BaseModel):
     type: LoadType
     magnitude: float
     region: str = Field(min_length=1)
-    direction: tuple[float, float, float]
+    direction: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     @model_validator(mode="after")
     def _load_must_be_effective(self) -> "LoadSpec":
@@ -184,6 +221,10 @@ class LoadSpec(BaseModel):
         if abs(self.magnitude) <= 1.0e-12:
             msg = "loads.magnitude 不能为 0。"
             raise ValueError(msg)
+        if self.type is LoadType.NORMAL_PRESSURE:
+            if any(self.direction):
+                raise ValueError("normal_pressure 不接受指定的方向向量。")
+            return self
         if all(abs(component) <= 1.0e-12 for component in self.direction):
             msg = "loads.direction 不能是零向量。"
             raise ValueError(msg)
@@ -260,6 +301,74 @@ class MeshSizeFieldSpec(BaseModel):
         return self
 
 
+class CADCurvePairSpec(BaseModel):
+    """目标 CAD 边使用基准边网格的平移副本。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+    reference_topology_id: str = Field(min_length=1, max_length=128)
+    target_topology_id: str = Field(min_length=1, max_length=128)
+    translation: tuple[float, float, float]
+
+    @model_validator(mode="after")
+    def _validate_pair(self) -> "CADCurvePairSpec":
+        ids = (self.reference_topology_id, self.target_topology_id)
+        if any(not item.strip() or item.strip() != item for item in ids) or ids[0] == ids[1]:
+            raise ValueError("配对需要两个不同的 CAD 拓扑 ID。")
+        if not any(self.translation):
+            raise ValueError("配对平移向量不能为零。")
+        return self
+
+
+class StructuredRootRefinement(BaseModel):
+    """矩形实体自 X=0 固定端起的轴向加密。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+    size: float = Field(gt=0, description="加密区的最大轴向层厚，使用案例长度单位。")
+    depth: float = Field(gt=0, description="加密区沿 X 方向的最小覆盖深度，使用案例长度单位。")
+
+
+class StructuredSectionDivisions(BaseModel):
+    """矩形实体在全局 Y、Z 方向的等距基准划分数。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    y: int = Field(gt=0)
+    z: int = Field(gt=0)
+
+
+class StructuredSectionEdgeRefinement(BaseModel):
+    """从 Y、Z 轴各端向内选取对称带，平分其中的基准层。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    y_layers: int = Field(default=0, ge=0, description="Y 向每侧二等分的基准层数。")
+    z_layers: int = Field(default=0, ge=0, description="Z 向每侧二等分的基准层数。")
+    y_offset: int = Field(default=0, ge=0, description="在 Y 向每侧加密区外保留的基准层数。")
+    z_offset: int = Field(default=0, ge=0, description="在 Z 向每侧加密区外保留的基准层数。")
+
+    @model_validator(mode="after")
+    def _validate_active_axis(self) -> "StructuredSectionEdgeRefinement":
+        if not (self.y_layers or self.z_layers):
+            raise ValueError("截面加密至少需要一个非零层数。")
+        if (self.y_offset and not self.y_layers) or (self.z_offset and not self.z_layers):
+            raise ValueError("未加密的方向不能指定偏移层数。")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_offsets(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        # 省略零偏移，保证同一布局的案例摘要和幂等序列一致。
+        for name in ("y_offset", "z_offset"):
+            if data.get(name) == 0:
+                data.pop(name)
+        return data
+
+
+STRUCTURED_LAYOUT_FIELDS = ("root_refinement", "section_divisions", "section_edge_refinement")
+
+
 class MeshSpec(BaseModel):
     """网格参数。
 
@@ -267,6 +376,10 @@ class MeshSpec(BaseModel):
         element_type: 单元类型。
         seed_size: 全局网格种子尺寸，单位为 mm。
         local_size_fields: 绑定到 CAD 拓扑区域的局部尺寸场。
+        translated_curve_pairs: 共享一维离散的平移全等 CAD 边。
+        root_refinement: 矩形实体固定端的轴向加密控制。
+        section_divisions: 矩形实体的 Y、Z 基准划分数，省略时由种子尺寸确定。
+        section_edge_refinement: 矩形实体 Y、Z 方向每侧的加密层数及偏移。
 
     Returns:
         MeshSpec: 经过校验的网格参数。
@@ -276,7 +389,9 @@ class MeshSpec(BaseModel):
 
     Example:
         >>> MeshSpec(element_type="B31", seed_size=10)
-        MeshSpec(element_type=<ElementType.B31: 'B31'>, seed_size=10.0, local_size_fields=[])
+        MeshSpec(element_type=<ElementType.B31: 'B31'>, seed_size=10.0, local_size_fields=[],
+                 translated_curve_pairs=[], root_refinement=None, section_divisions=None,
+                 section_edge_refinement=None)
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -289,6 +404,15 @@ class MeshSpec(BaseModel):
         description="CAD 区域局部尺寸场，尺寸单位为 mm。",
     )
 
+    translated_curve_pairs: list[CADCurvePairSpec] = Field(default_factory=list)
+    root_refinement: StructuredRootRefinement | None = None
+    section_divisions: StructuredSectionDivisions | None = None
+    section_edge_refinement: StructuredSectionEdgeRefinement | None = None
+
+    @property
+    def has_structured_layout(self) -> bool:
+        return any(getattr(self, name) is not None for name in STRUCTURED_LAYOUT_FIELDS)
+
     @field_validator("seed_size")
     @classmethod
     def _seed_size_must_be_finite(cls, value: float) -> float:
@@ -298,7 +422,12 @@ class MeshSpec(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _local_size_fields_must_be_unique_and_refine(self) -> "MeshSpec":
+    def _validate_discretization(self) -> "MeshSpec":
+        if self.has_structured_layout:
+            if self.element_type not in STRUCTURED_HEXAHEDRA:
+                raise ValueError("结构化网格划分需要 C3D8 或 C3D8R 单元。")
+            if self.local_size_fields or self.translated_curve_pairs:
+                raise ValueError("结构化网格划分不能与 CAD 局部尺寸场或边配对同时使用。")
         names = [canonical_region_name(item.region) for item in self.local_size_fields]
         if len(names) != len(set(names)):
             raise ValueError("mesh.local_size_fields.region 不能重复。")
@@ -308,6 +437,13 @@ class MeshSpec(BaseModel):
                 "mesh.local_size_fields.size 不能大于全局 seed_size: "
                 + ", ".join(sorted(oversized))
             )
+        ids = [
+            curve
+            for pair in self.translated_curve_pairs
+            for curve in (pair.reference_topology_id, pair.target_topology_id)
+        ]
+        if len(ids) != len(set(ids)):
+            raise ValueError("同一 CAD 边只能参与一组平移配对。")
         return self
 
 
@@ -348,6 +484,7 @@ class ModelParams(BaseModel):
         case_id: 模型能力或验证案例编号。
         load_case: 载荷工况编号。
         mesh_file: 求解使用的网格文件。
+        cad_partition: 多实体 CAD 的材料分区和连接声明。
         metadata: 输入来源和扩展诊断元数据。
 
     Returns:
@@ -385,6 +522,30 @@ class ModelParams(BaseModel):
     load_case: str = ""
     mesh_file: Optional[Path] = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+    cad_partition: CADPartitionSpec | None = None
+
+    @model_validator(mode="after")
+    def _validate_mesh_features(self) -> "ModelParams":
+        linear_cad = (
+            self.geometry.type is GeometryType.SOLID
+            and self.mesh.element_type in CAD_TETRAHEDRA
+            and self.analysis.type is AnalysisType.STATIC
+            and not self.analysis.nlgeom
+            and isinstance(self.metadata.get("cad_geometry"), dict)
+        )
+        if self.cad_partition is not None and not linear_cad:
+            raise ValueError("CAD 材料分区需要四面体直接网格及线弹性静力模型。")
+        if self.mesh.translated_curve_pairs and not linear_cad:
+            raise ValueError("CAD 边配对需要四面体直接网格及线弹性静力模型。")
+        if self.mesh.has_structured_layout and (
+            self.geometry.type is not GeometryType.SOLID
+            or set(self.geometry.dimensions) != {"length", "width", "height"}
+            or self.analysis.type is not AnalysisType.STATIC
+            or self.analysis.nlgeom
+            or "cad_geometry" in self.metadata
+        ):
+            raise ValueError("结构化网格划分适用于参数化矩形实体的线弹性静力分析。")
+        return self
 
     def to_simulation_case(
         self,

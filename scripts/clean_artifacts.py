@@ -1,10 +1,4 @@
-"""清理仓库内可再生成产物，保护跟踪文件与求解锁。
-
-默认只处理能够由项目工具重新生成的缓存和构建产物。正式运行证据、FEM
-文件和 Studio 正式证据目录需要显式选择对应选项；``--dry-run`` 可在删除
-前列出精确目标。删除失败时返回非零状态，并报告失败路径、已删除目标数量
-和可直接执行的 PowerShell 命令。
-"""
+"""清理仓库内可再生成产物。默认保留正式运行证据和 Studio 作业数据。"""
 
 from __future__ import annotations
 
@@ -35,6 +29,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     tracked = _tracked_paths()
+    evidence_root = REPO_ROOT / "mechagent_output"
+    studio_runtime = evidence_root / ".studio"
+    protected_roots = {REPO_ROOT / name for name in (".git", "knowledge/raw", "knowledge/sources")}
+    if not args.include_runs:
+        protected_roots.add(evidence_root)
+        protected_roots.update(
+            evidence
+            for name in (
+                "studio-browser-evidence",
+                "studio-browser-auth-evidence",
+                "studio-http-evidence",
+            )
+            if (evidence := REPO_ROOT / "dist" / name).exists()
+        )
     patterns = [
         "__pycache__",
         ".pytest_cache",
@@ -117,9 +125,9 @@ def main(argv: list[str] | None = None) -> int:
         if locks:
             raise RuntimeError(f"存在求解锁，请核实作业状态后处理锁文件: {locks[0]}")
     if args.include_studio_runtime:
-        targets.append(REPO_ROOT / "mechagent_output" / ".studio")
+        targets.append(studio_runtime)
     if args.include_runs:
-        targets.append(REPO_ROOT / "mechagent_output")
+        targets.append(evidence_root)
         targets.extend(
             path
             for pattern in ("*.frd", "*.dat", "*.sta", "*.msg")
@@ -127,8 +135,14 @@ def main(argv: list[str] | None = None) -> int:
             if path.is_file()
         )
     # 在任何删除发生前验证全部目标，避免部分清理后才发现越界。
-    removable = []
+    removable: set[Path] = set()
     for path in targets:
+        # 删除构建目录时也要检查其子目录，避免连同独立门禁证据一起删除。
+        crosses_protected_root = any(
+            path.is_relative_to(root) or root.is_relative_to(path) for root in protected_roots
+        )
+        if crosses_protected_root and not (args.include_studio_runtime and path == studio_runtime):
+            continue
         _ensure_inside_repo(path)
         if not path.exists():
             continue
@@ -136,8 +150,8 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if path.is_dir() and next(path.rglob("*.lck"), None) is not None:
             raise RuntimeError(f"清理目标内存在求解锁: {path}")
-        removable.append(path)
-    ordered = sorted(set(removable), key=lambda item: len(item.parts), reverse=True)
+        removable.add(path)
+    ordered = sorted(path for path in removable if removable.isdisjoint(path.parents))
     if args.dry_run:
         for path in ordered:
             print(path)

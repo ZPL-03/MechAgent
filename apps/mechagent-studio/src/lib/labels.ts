@@ -1,6 +1,13 @@
 import type { TaskSummary } from "../types";
 import { arrayValue, formatNumber, formatUnknownNumber, textValue } from "./format";
 
+/** 已注册后端使用工具名称；扩展适配器保留返回的标识。 */
+export function solverLabel(value?: string) {
+  if (value === "abaqus") return "Abaqus/Standard";
+  if (value === "calculix") return "CalculiX";
+  return value;
+}
+
 export function geometryLabel(
   geometry: Record<string, unknown> | null,
   dimensions: Record<string, unknown> | null

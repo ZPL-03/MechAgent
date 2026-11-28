@@ -37,8 +37,8 @@ def _solver_path() -> str:
 
 
 @pytest.mark.real_solver
-def test_tc01_cantilever_static_error_below_one_percent() -> None:
-    result = run_tc01(solver_path=_solver_path())
+def test_tc01_cantilever_static_error_below_one_percent(tmp_path: Path) -> None:
+    result = run_tc01(solver_path=_solver_path(), work_dir=tmp_path)
 
     assert result.case_id == "TC-01"
     assert result.relative_error < 0.01
@@ -46,8 +46,8 @@ def test_tc01_cantilever_static_error_below_one_percent() -> None:
 
 
 @pytest.mark.real_solver
-def test_tc02_plate_bending_error_below_two_percent() -> None:
-    result = run_tc02(solver_path=_solver_path())
+def test_tc02_plate_bending_error_below_two_percent(tmp_path: Path) -> None:
+    result = run_tc02(solver_path=_solver_path(), work_dir=tmp_path)
 
     assert result.case_id == "TC-02"
     assert result.relative_error < 0.02
@@ -55,8 +55,8 @@ def test_tc02_plate_bending_error_below_two_percent() -> None:
 
 
 @pytest.mark.real_solver
-def test_tc03_solid_axial_error_below_eight_percent() -> None:
-    result = run_tc03(solver_path=_solver_path())
+def test_tc03_solid_axial_error_below_eight_percent(tmp_path: Path) -> None:
+    result = run_tc03(solver_path=_solver_path(), work_dir=tmp_path)
 
     assert result.case_id == "TC-03"
     assert result.relative_error < 0.08
@@ -64,8 +64,8 @@ def test_tc03_solid_axial_error_below_eight_percent() -> None:
 
 
 @pytest.mark.real_solver
-def test_tc04_cantilever_uniform_load_error_below_two_percent() -> None:
-    result = run_tc04(solver_path=_solver_path())
+def test_tc04_cantilever_uniform_load_error_below_two_percent(tmp_path: Path) -> None:
+    result = run_tc04(solver_path=_solver_path(), work_dir=tmp_path)
 
     assert result.case_id == "TC-04"
     assert result.relative_error < 0.02
@@ -73,8 +73,8 @@ def test_tc04_cantilever_uniform_load_error_below_two_percent() -> None:
 
 
 @pytest.mark.real_solver
-def test_tc05_solid_axial_force_error_below_eight_percent() -> None:
-    result = run_tc05(solver_path=_solver_path())
+def test_tc05_solid_axial_force_error_below_eight_percent(tmp_path: Path) -> None:
+    result = run_tc05(solver_path=_solver_path(), work_dir=tmp_path)
 
     assert result.case_id == "TC-05"
     assert result.relative_error < 0.08
@@ -118,8 +118,8 @@ def test_calculix_executes_multiple_static_steps_and_returns_field_history(
 
 
 @pytest.mark.real_solver
-def test_core_benchmark_suite_contains_five_real_cases() -> None:
-    results = run_core_benchmarks(solver_path=_solver_path())
+def test_core_benchmark_suite_contains_five_real_cases(tmp_path: Path) -> None:
+    results = run_core_benchmarks(solver_path=_solver_path(), work_dir=tmp_path)
 
     assert [result.case_id for result in results] == ["TC-01", "TC-02", "TC-03", "TC-04", "TC-05"]
     assert all(result.passed for result in results)

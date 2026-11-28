@@ -50,10 +50,12 @@ class PostProcAgent:
             1.0
         """
 
-        scalars = self.processor.summarize(solver_result.to_mapping()).scalars
+        scalars = self.processor.summarize(
+            solver_result.to_mapping(include_solver_fields=False)
+        ).scalars
         trace = self.advisor.advise(
             "PostProcAgent",
             "检查后处理标量、单位和关键结果字段",
-            advisory_payload(scalars),
+            lambda: advisory_payload(scalars),
         )
         return PostProcessingSummary.from_solver_summary(solver_result, trace, scalars)

@@ -5,14 +5,14 @@ import "./theme/themes.css";
 import "./theme/base.css";
 import "./styles.css";
 import { ThemeProvider } from "./theme/ThemeProvider";
-import { App } from "./App";
+import { Studio } from "./Studio";
 import { LocaleProvider } from "./i18n/LocaleProvider";
 
 createRoot(document.getElementById("root") as HTMLElement).render(
   <StrictMode>
     <ThemeProvider>
       <LocaleProvider>
-        <App />
+        <Studio />
       </LocaleProvider>
     </ThemeProvider>
   </StrictMode>,

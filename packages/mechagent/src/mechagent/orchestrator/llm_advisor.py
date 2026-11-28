@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Optional
 
 from pydantic import BaseModel, ConfigDict
@@ -64,13 +65,13 @@ class AgentLLMAdvisor:
     def __init__(self, config: Optional[MechAgentConfig]) -> None:
         self.config = config
 
-    def advise(self, agent: str, task: str, payload: str) -> AgentLLMTrace:
+    def advise(self, agent: str, task: str, payload: str | Callable[[], str]) -> AgentLLMTrace:
         """调用 LLM 生成 Agent 工程审阅输出。
 
         Args:
             agent: Agent 名称。
             task: Agent 任务说明。
-            payload: 结构化或自然语言上下文。
+            payload: 上下文文本，或在启用远端调用时生成上下文的函数。
 
         Returns:
             AgentLLMTrace: 调用审计记录。
@@ -96,7 +97,7 @@ class AgentLLMAdvisor:
         self,
         agent: str,
         task: str,
-        payload: str,
+        payload: str | Callable[[], str],
         output_contract: str,
         *,
         timeout_seconds: float | None = None,
@@ -107,7 +108,7 @@ class AgentLLMAdvisor:
         Args:
             agent: Agent 名称。
             task: Agent 任务说明。
-            payload: 结构化或自然语言上下文。
+            payload: 上下文文本，或在启用远端调用时生成上下文的函数。
             output_contract: 输出 JSON 契约说明。
 
         Returns:
@@ -127,7 +128,10 @@ class AgentLLMAdvisor:
         if not settings.base_url or not settings.api_key or not settings.model:
             return AgentLLMTrace(agent=agent, used=False)
 
-        prompt = _build_prompt(agent, task, payload, output_contract)
+        # 只有远端调用已启用并满足配置时才构造审阅上下文。
+        prompt = _build_prompt(
+            agent, task, payload() if callable(payload) else payload, output_contract
+        )
         llm_config = LLMConfig(
             base_url=settings.base_url,
             api_key=settings.api_key,

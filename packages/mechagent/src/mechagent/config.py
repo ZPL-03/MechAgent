@@ -16,6 +16,7 @@ from mechagent.core.factory import (
     registered_meshers,
     registered_solvers,
 )
+from mechagent.core.mesher import CADVolumeOptimization
 from mechagent.evidence import public_value
 
 
@@ -97,7 +98,7 @@ class AbaqusSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    path: str = r"D:\Abaqus2023\Commands\abaqus.bat"
+    path: str = "abaqus"
     num_cpus: int = Field(default=1, ge=1)
     timeout: int = Field(default=3600, ge=1)
     max_concurrent: int = Field(default=1, ge=1)
@@ -152,12 +153,16 @@ class SolverSettings(BaseModel):
         return _registered_config_name(value, registered_solvers(), "solver.default", "求解器")
 
 
+DEFAULT_MESH_MIN_QUALITY = 0.3
+
+
 class MesherSettings(BaseModel):
     """网格器配置。
 
     Args:
         default: 默认网格器名称。
         min_quality: 最小质量阈值。
+        cad_volume_optimization: Gmsh CAD 体单元优化方式。
 
     Returns:
         MesherSettings: 经过校验的网格器配置。
@@ -167,13 +172,14 @@ class MesherSettings(BaseModel):
 
     Example:
         >>> MesherSettings()
-        MesherSettings(default='calculix-inp', min_quality=0.3)
+        MesherSettings(default='calculix-inp', min_quality=0.3, cad_volume_optimization='none')
     """
 
     model_config = ConfigDict(extra="forbid")
 
     default: str = "calculix-inp"
-    min_quality: float = Field(default=0.3, ge=0.0, le=1.0)
+    min_quality: float = Field(default=DEFAULT_MESH_MIN_QUALITY, ge=0.0, le=1.0)
+    cad_volume_optimization: CADVolumeOptimization = "none"
 
     @field_validator("default")
     @classmethod
@@ -339,12 +345,17 @@ class OrchestratorSettings(BaseModel):
         return normalized
 
 
+DEFAULT_STATIC_NODE_FRAME_LIMIT = 100_000
+MAX_STATIC_NODE_FRAME_LIMIT = 160_000
+
+
 class OutputSettings(BaseModel):
     """输出配置。
 
     Args:
         default_format: 默认报告格式。
         output_dir: 输出目录。
+        static_node_frame_limit: 文件案例的节点数与预计输出帧数乘积上限。
 
     Returns:
         OutputSettings: 经过校验的输出配置。
@@ -357,10 +368,16 @@ class OutputSettings(BaseModel):
         OutputSettings(default_format='markdown', output_dir=WindowsPath('mechagent_output'))
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     default_format: str = "markdown"
     output_dir: Path = Path("mechagent_output")
+    static_node_frame_limit: int = Field(
+        default=DEFAULT_STATIC_NODE_FRAME_LIMIT,
+        strict=True,
+        ge=1,
+        le=MAX_STATIC_NODE_FRAME_LIMIT,
+    )
 
     @field_validator("default_format")
     @classmethod
@@ -408,10 +425,10 @@ class AuthPrincipalSettings(BaseModel):
         return normalized
 
 
-class StudioSettings(BaseModel):
-    """本机持久队列；相对数据库路径以 Studio 启动目录为基准。"""
+class StudioStorageSettings(BaseModel):
+    """API 和 worker 共用的数据库、对象存储及限额配置。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     database: Path = Path("mechagent_output/.studio/jobs.sqlite3")
     artifact_root: Path | None = None
@@ -420,11 +437,24 @@ class StudioSettings(BaseModel):
     artifact_s3_prefix: str = "mechagent"
     artifact_s3_endpoint_url: str = ""
     artifact_s3_region: str = ""
-    max_workers: int = Field(default=2, ge=1, le=32)
-    max_queued: int = Field(default=32, ge=1, le=10000)
     max_active_jobs_per_project: int = Field(default=8, ge=1, le=10000)
     max_result_bytes: int = Field(default=100 * 1024 * 1024, ge=1024, le=10 * 1024**3)
     max_storage_bytes: int | None = Field(default=None, ge=1024)
+
+    @model_validator(mode="after")
+    def _artifact_backend_must_be_configured(self) -> "StudioStorageSettings":
+        if self.artifact_backend not in {"filesystem", "s3"}:
+            raise ValueError("studio.artifact_backend 只能是 filesystem 或 s3。")
+        if self.artifact_backend == "s3" and not self.artifact_s3_bucket.strip():
+            raise ValueError("studio.artifact_backend=s3 时必须配置 studio.artifact_s3_bucket。")
+        return self
+
+
+class StudioSettings(StudioStorageSettings):
+    """本机持久队列；相对数据库路径以 Studio 启动目录为基准。"""
+
+    max_workers: int = Field(default=2, ge=1, le=32)
+    max_queued: int = Field(default=32, ge=1, le=10000)
     rate_limit_requests: int | None = Field(default=120, ge=1)
     rate_limit_window_seconds: int = Field(default=60, ge=1, le=3600)
     startup_timeout: int = Field(default=60, ge=5)
@@ -475,14 +505,6 @@ class StudioSettings(BaseModel):
         digests = [item.api_key_sha256 for item in self.auth_principals]
         if len(digests) != len(set(digests)):
             raise ValueError("studio.auth_principals 不能重复使用 API key 摘要。")
-        return self
-
-    @model_validator(mode="after")
-    def _artifact_backend_must_be_configured(self) -> "StudioSettings":
-        if self.artifact_backend not in {"filesystem", "s3"}:
-            raise ValueError("studio.artifact_backend 只能是 filesystem 或 s3。")
-        if self.artifact_backend == "s3" and not self.artifact_s3_bucket.strip():
-            raise ValueError("studio.artifact_backend=s3 时必须配置 studio.artifact_s3_bucket。")
         return self
 
 

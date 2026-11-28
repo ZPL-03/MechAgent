@@ -39,6 +39,7 @@ export function SidePanel({
   onSelectHistory,
   facts,
   serverJobs,
+  showLocalHistory,
 }: {
   selectedSideTab: SideTab;
   onSelectSideTab: (tab: SideTab) => void;
@@ -57,6 +58,7 @@ export function SidePanel({
   onSelectHistory: (item: RunHistoryItem) => void;
   facts: DisplayItem[];
   serverJobs: ReactNode;
+  showLocalHistory: boolean;
 }) {
   const { t } = useI18n();
   const tabs: Array<{
@@ -114,14 +116,14 @@ export function SidePanel({
           />
         )}
         {selectedSideTab === "history" && (
-          <>{serverJobs}<HistoryList
+          <>{serverJobs}{showLocalHistory && <HistoryList
             activeHistoryId={activeHistoryId}
             history={history}
             recentlyClearedCount={recentlyClearedCount}
             onClear={onClearHistory}
             onUndoClear={onUndoClear}
             onSelect={onSelectHistory}
-          /></>
+          />}</>
         )}
         {selectedSideTab === "facts" && <FactList facts={facts} />}
       </div>

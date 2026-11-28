@@ -26,13 +26,20 @@ from mechagent.core.models import (
     GeometrySpec,
     GeometryType,
     LoadSpec,
+    LoadStepSpec,
     LoadType,
     MaterialSpec,
     MeshSpec,
     ModelParams,
+    SimulationCase,
 )
-from mechagent.core.validation import cantilever_tip_deflection, tc01_model_params
+from mechagent.core.validation import (
+    cantilever_tip_deflection,
+    tc01_model_params,
+    tc05_model_params,
+)
 from mechagent.evidence import sha256
+from mechagent.orchestrator.agents.reporter import ReporterAgent
 from mechagent.orchestrator.agents.solver import SolverAgent
 from mechagent.orchestrator.capabilities import (
     SimulationCapability,
@@ -43,7 +50,7 @@ from mechagent.orchestrator.evaluation import (
     ResultEvaluationContext,
     evaluate_structural_static_result,
 )
-from mechagent.orchestrator.models import TaskItem
+from mechagent.orchestrator.models import SolverRunSummary, TaskItem, TaskRunRecord
 
 
 def test_solver_evaluation_rejects_unverified_geometry_type() -> None:
@@ -162,6 +169,174 @@ def test_solver_evaluation_marks_failed_unreferenced_result_as_failed() -> None:
     assert result["passed"] is False
     assert result["verification_status"] == "failed"
     assert "reference" not in result
+
+
+@pytest.mark.parametrize(
+    ("solved", "displacement", "reaction", "verification_status", "equilibrium_status"),
+    [
+        (True, 1e-9, 1e-6, "passed", "passed"),
+        (True, 2e-9, 0.0, "failed", "passed"),
+        (True, 0.0, 0.01, "passed", "failed"),
+        (False, 0.0, 0.0, "failed", "failed"),
+    ],
+)
+def test_unloaded_solid_uses_absolute_error_and_independent_equilibrium(
+    solved: bool,
+    displacement: float,
+    reaction: float,
+    verification_status: str,
+    equilibrium_status: str,
+) -> None:
+    loaded = tc05_model_params()
+    model = loaded.model_copy(
+        update={"loads": [loaded.loads[0].model_copy(update={"magnitude": 0})]}
+    )
+    values = {
+        "success": solved,
+        "nodes": {"1": [0.0, 0.0, 0.0], "2": [200.0, 0.0, 0.0]},
+        "fields": {
+            "displacement": {"location": "node", "values": {"2": [displacement, 0.0, 0.0]}},
+            "reaction_force": {"location": "node", "values": {"1": [reaction, 0.0, 0.0]}},
+        },
+    }
+    result = SolverRunSummary.from_mapping(
+        evaluate_structural_static_result(
+            ResultEvaluationContext(
+                model_params=model,
+                solver_result=values,
+                solver_name="abaqus",
+                task_case_id="TC-05",
+                task_title="零载荷杆件",
+            )
+        )
+    )
+
+    assert result.reference == 0
+    assert result.relative_error is None and result.tolerance is None
+    assert result.absolute_error == displacement and result.absolute_tolerance == 1e-9
+    assert result.verification_status == verification_status
+    assert result.passed == (verification_status == "passed")
+    assert result.equilibrium is not None and result.equilibrium.status == equilibrium_status
+
+
+@pytest.mark.parametrize(
+    ("fault", "reference_status", "equilibrium_status", "case_status"),
+    [
+        ("displacement_error", "failed", "passed", "failed"),
+        ("reaction_error", "passed", "failed", "failed"),
+        ("missing_reaction", "passed", "unverified", "unverified"),
+        ("missing_support_coordinate", "passed", "unverified", "unverified"),
+        ("missing_end_node", "unverified", "passed", "unverified"),
+        ("none", "passed", "passed", "passed"),
+    ],
+)
+def test_evaluate_solids_by_native_end_frame(
+    fault: str, reference_status: str, equilibrium_status: str, case_status: str
+) -> None:
+    base = SimulationCase.from_model_params(tc05_model_params())
+    model = base.model
+    dimensions = model.geometry.dimensions
+    length, width, height = (dimensions[name] for name in ("length", "width", "height"))
+    force = model.loads[0].magnitude
+    displacement = force * length / (width * height * model.material.E)
+    steps = [
+        LoadStepSpec(step_id="load", sequence=1, duration=0.25),
+        LoadStepSpec(step_id="unload", sequence=2, duration=0.5, load_scale=0),
+        LoadStepSpec(step_id="reload", sequence=3, duration=0.75, load_scale=0.5),
+    ]
+    case = base.model_copy(update={"load_steps": steps})
+    mesh = {"1": [0, 0, 0], "2": [0, width, height], "3": [length, 0, 0]}
+    mesh["4"] = [length, width, height]
+
+    def frame(sequence: int, time: float, axial: float, applied: float) -> dict[str, Any]:
+        return {
+            "step_index": sequence,
+            "frame_index": 1,
+            "frame_role": "solution",
+            "total_time": time,
+            "displacement": {
+                "location": "node",
+                "values": {
+                    "1": [0, 0, 0],
+                    "2": [0, 0, 0],
+                    "3": [axial, 0, 0],
+                    "4": [axial, 0, 0],
+                },
+            },
+            "reaction_force": {
+                "location": "node",
+                "values": {
+                    "1": [-applied / 2, 0, 0],
+                    "2": [-applied / 2, 0, 0],
+                },
+            },
+        }
+
+    first = frame(1, 0.25, displacement, force)
+    if fault == "displacement_error":
+        first["displacement"]["values"]["4"][0] *= 2
+    elif fault == "reaction_error":
+        first["reaction_force"]["values"]["2"][0] = 0
+    elif fault == "missing_reaction":
+        # 剩余反力的和恰好正确，支撑覆盖仍不完整。
+        first["reaction_force"]["values"] = {"1": [-force, 0, 0]}
+    elif fault == "missing_end_node":
+        first["displacement"]["values"].pop("4")
+    initial = {"step_name": "load", "frame_index": 0, "frame_role": "initial", "total_time": 0}
+    second = frame(2, 0.75, 1e-11, 0)
+    final = frame(3, 1.5, 0.5 * displacement, 0.5 * force)
+    native = dict(mesh)
+    if fault == "missing_support_coordinate":
+        native.pop("2")
+    # 归档顺序、请求场投影和旧末步标量不能影响帧身份或参考计算。
+    result = evaluate_structural_static_result(
+        ResultEvaluationContext(
+            model_params=case.to_step_model_params("reload"),
+            solver_result={
+                "success": True,
+                "nodes": native,
+                "mesh_nodes": mesh,
+                "field_history": [final, initial, second, first],
+                "step_results": [{"step_id": "load", "fields": {}}],
+                "axial_displacement_mm": 999,
+            },
+            solver_name="calculix",
+            task_case_id="TC-05",
+            task_title="实体轴向载荷",
+            simulation_case=case,
+        )
+    )
+    summary = SolverRunSummary.from_mapping(result)
+    assert summary.success and summary.verification_status == "passed"
+    assert summary.verification_step == "reload"
+    assert summary.case_verification_status == case_status
+    assert [step.step_id for step in summary.step_evaluations] == ["load", "unload", "reload"]
+    load, unload, reload = summary.step_evaluations
+    assert (load.increment, load.total_time) == (1, 0.25)
+    assert load.verification_status == reference_status
+    assert load.equilibrium.status == equilibrium_status
+    assert load.equilibrium.applied_resultant == (force, 0, 0)
+    assert unload.absolute_error == 1e-11 and unload.absolute_tolerance == 1e-9
+    assert unload.reference == 0 and unload.relative_error is None
+    assert unload.equilibrium.status == (
+        "unverified" if fault == "missing_support_coordinate" else "passed"
+    )
+    assert reload.reference == pytest.approx(0.5 * displacement)
+    assert summary.predicted == reload.predicted and summary.equilibrium == reload.equilibrium
+    assert "step_evaluations" not in summary.values
+    assert SolverRunSummary.model_validate_json(summary.model_dump_json()) == summary
+
+    report = ReporterAgent().render(
+        [
+            TaskRunRecord(
+                task=TaskItem(task_id="TASK_1", case_id="TC-05", title="实体轴向载荷"),
+                solver_result=summary,
+            )
+        ]
+    )
+    assert "| 1. `load` | 1 | 0.25 |" in report
+    if fault == "reaction_error":
+        assert any(line.endswith("| 完成 | 未通过 |") for line in report.splitlines())
 
 
 def test_solver_agent_uses_capability_evaluator(tmp_path: Path) -> None:

@@ -14,20 +14,44 @@ import shutil
 import sqlite3
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
-from mechagent.evidence import artifact_records, atomic_json, sha256, verify_manifest
-from mechagent.runtime.artifacts import ArtifactStore
+from mechagent.config import StudioStorageSettings
+from mechagent.evidence import (
+    artifact_records,
+    atomic_json,
+    public_value,
+    sha256,
+    verify_manifest,
+    write_manifest,
+)
+from mechagent.runtime.artifacts import (
+    ArtifactStore,
+    ArtifactTransferError,
+    create_studio_artifact_store,
+)
 from mechagent.runtime.auth import Principal, normalize_identity_fields
 
 ACTIVE = ("starting", "running", "cancelling")
 TERMINAL = ("succeeded", "failed", "cancelled", "interrupted")
-DATABASE_SCHEMA_VERSION = 9
+DATABASE_SCHEMA_VERSION = 11
 DEFAULT_MAX_RESULT_BYTES = 100 * 1024 * 1024
+WORKER_STORE_SETTINGS_ENV = "MECHAGENT_WORKER_STORE_SETTINGS"
+_INPUT_PREFIX = "inputs/"
+_INPUT_UPLOAD_LEASE_SECONDS = 900
+
+
+@dataclass(frozen=True)
+class JobInput:
+    """进入队列前归档的不可变输入。"""
+
+    path: str
+    content: bytes
 
 
 class QueueFullError(ValueError):
@@ -121,6 +145,64 @@ def _normalize_artifact_path(value: str) -> str:
     return path.as_posix()
 
 
+def prune_studio_artifacts(
+    database: Path, artifact_store: Any, *, older_than: float, apply: bool = False
+) -> list[str]:
+    """从已有作业库读取保留集合；删除期间阻止新的引用提交。"""
+
+    database = database.resolve()
+    if not database.is_file():
+        raise FileNotFoundError(f"Studio 作业数据库不存在：{database}")
+    prune = getattr(artifact_store, "prune_unreferenced", None)
+    if not callable(prune):
+        raise TypeError("对象存储后端不支持保留清理。")
+    # URI mode 禁止 SQLite 初始化新库；不运行迁移或切换 journal 模式。
+    mode = "rw" if apply else "ro"
+    with closing(
+        sqlite3.connect(
+            f"{database.as_uri()}?mode={mode}", uri=True, timeout=15, isolation_level=None
+        )
+    ) as connection:
+        connection.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version != DATABASE_SCHEMA_VERSION:
+            raise ValueError(
+                f"对象回收要求数据库版本 {DATABASE_SCHEMA_VERSION}，实际为 {version}。"
+            )
+        if apply and connection.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+            raise ValueError("Studio 作业数据库完整性检查失败。")
+        placeholders = ",".join("?" for _ in TERMINAL)
+        if connection.execute(
+            f"SELECT 1 FROM jobs WHERE status IS NULL OR status NOT IN ({placeholders}) LIMIT 1",
+            TERMINAL,
+        ).fetchone():
+            raise RuntimeError("存在未终态或未知状态 Studio 作业，拒绝回收对象。")
+        required = {
+            row[0]
+            for row in connection.execute(
+                "SELECT result_hash FROM jobs WHERE result_hash IS NOT NULL "
+                "UNION SELECT digest FROM job_artifacts"
+            )
+        }
+        # 无持久引用时无法核对作业库与对象范围，不允许据此删除对象。
+        if apply and not required:
+            raise RuntimeError("作业库没有已登记的对象引用，拒绝回收对象。")
+        # 在途对象可能尚未写入；有效上传租约只用于保留，不参与缺失检查。
+        uploading = {
+            row[0]
+            for row in connection.execute(
+                "SELECT digest FROM input_uploads WHERE expires_at>?", (time.time(),)
+            )
+        }
+        protected = required | uploading
+        if apply:
+            return list(
+                prune(protected, older_than=older_than, apply=True, required_references=required)
+            )
+    # 预览使用读取时的引用快照；远端列表扫描不延长 SQLite 读事务。
+    return list(prune(protected, older_than=older_than, apply=False, required_references=required))
+
+
 class JobStore:
     def __init__(
         self,
@@ -159,14 +241,23 @@ class JobStore:
                 connection.rollback()
                 raise
 
+    @classmethod
+    def from_settings(cls, settings: StudioStorageSettings) -> JobStore:
+        """使用同一份配置构造 API 和 worker 的存储。"""
+
+        return cls(
+            settings.database,
+            artifact_store=create_studio_artifact_store(settings),
+            max_active_jobs_per_project=settings.max_active_jobs_per_project,
+            max_result_bytes=settings.max_result_bytes,
+            max_storage_bytes=settings.max_storage_bytes,
+        )
+
     @staticmethod
     def _migrate(connection: sqlite3.Connection) -> None:
         """在一个事务中完成可重复执行的向前迁移。
 
-        v1 是早期队列表结构；v2 增加迁移记录并确保提交时保存配置哈希；v3
-        为作业增加主体和项目归属，v4 保存结果字节数，v5 保存 worker 资源用量，v6
-        增加主体目录，v7 为作业和审计记录增加组织归属，v8 保存 worker 退出码，v9 保存作业对象清单。
-        旧作业归入 local/default。
+        历史作业缺少组织和项目时归入 local/default；缺少结构化输入时视为自然语言作业。
         迁移只做可回滚的加法操作。缺少配置文件的历史作业保留空哈希，worker
         会拒绝执行并要求显式重新提交，避免把未经确认的旧输入静默求解。
         """
@@ -196,7 +287,7 @@ class JobStore:
                     parent_job_id TEXT REFERENCES jobs(job_id), result_hash TEXT,
                     result_bytes INTEGER,
                     cpu_user_seconds REAL, cpu_system_seconds REAL, peak_rss_bytes INTEGER,
-                    worker_exit_code INTEGER,
+                    worker_exit_code INTEGER, case_input_json TEXT,
                     config_hash TEXT NOT NULL, owner TEXT NOT NULL DEFAULT 'local',
                     project_id TEXT NOT NULL DEFAULT 'default',
                     organization TEXT NOT NULL DEFAULT 'local'
@@ -252,6 +343,8 @@ class JobStore:
                 )
             if "worker_exit_code" not in columns:
                 connection.execute("ALTER TABLE jobs ADD COLUMN worker_exit_code INTEGER")
+            if "case_input_json" not in columns:
+                connection.execute("ALTER TABLE jobs ADD COLUMN case_input_json TEXT")
         connection.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, created_at)")
         connection.execute("CREATE INDEX IF NOT EXISTS events_job ON events(job_id, sequence)")
         connection.execute(
@@ -267,6 +360,13 @@ class JobStore:
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS job_artifacts_digest ON job_artifacts(digest)"
+        )
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS input_uploads (
+                upload_id TEXT PRIMARY KEY,
+                digest TEXT NOT NULL,
+                expires_at REAL NOT NULL
+            )"""
         )
         connection.execute(
             """CREATE TABLE IF NOT EXISTS audit_events (
@@ -309,42 +409,14 @@ class JobStore:
             for row in connection.execute("SELECT version FROM schema_migrations").fetchall()
         }
         now = time.time()
-        if 1 not in known:
-            connection.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(1,?)", (now,)
-            )
-        if 2 not in known:
-            connection.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(2,?)", (now,)
-            )
-        if 3 not in known:
-            connection.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(3,?)", (now,)
-            )
-        if 4 not in known:
-            connection.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(4,?)", (now,)
-            )
-        if 5 not in known:
-            connection.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(5,?)", (now,)
-            )
-        if 6 not in known:
-            connection.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(6,?)", (now,)
-            )
-        if 7 not in known:
-            connection.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(7,?)", (now,)
-            )
-        if 8 not in known:
-            connection.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(8,?)", (now,)
-            )
-        if 9 not in known:
-            connection.execute(
-                "INSERT INTO schema_migrations(version,applied_at) VALUES(9,?)", (now,)
-            )
+        connection.executemany(
+            "INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)",
+            [
+                (version, now)
+                for version in range(1, DATABASE_SCHEMA_VERSION + 1)
+                if version not in known
+            ],
+        )
         connection.execute(f"PRAGMA user_version={DATABASE_SCHEMA_VERSION}")
 
     @contextmanager
@@ -385,69 +457,150 @@ class JobStore:
         owner: str = "local",
         project_id: str = "default",
         organization: str = "local",
+        case_input_json: str | None = None,
+        input_file: JobInput | None = None,
     ) -> dict[str, Any]:
         if not organization.strip() or len(organization.strip()) > 128:
             raise ValueError("组织标识必须为 1 到 128 个字符。")
-        with self.transaction() as connection:
-            if idempotency_key is not None:
-                existing = connection.execute(
-                    "SELECT * FROM jobs WHERE idempotency_key=?", (idempotency_key,)
-                ).fetchone()
-                if existing is not None:
-                    if (
-                        existing["request"],
-                        bool(existing["use_llm_agents"]),
-                        existing["parent_job_id"],
-                        existing["config_path"],
-                        existing["owner"],
-                        existing["project_id"],
-                        existing["organization"],
-                    ) != (
-                        request,
-                        use_llm_agents,
-                        parent_job_id,
-                        str(config_path.resolve()),
-                        owner,
-                        project_id,
-                        organization,
-                    ):
-                        raise IdempotencyError("幂等键已用于不同请求。")
-                    return dict(existing)
-            self._ensure_storage_quota()
-            count = connection.execute(
-                "SELECT COUNT(*) FROM jobs WHERE status='queued'"
-            ).fetchone()[0]
-            if count >= max_queued:
-                raise QueueFullError("作业队列已满。")
-            if self.max_active_jobs_per_project is not None:
-                project_count = connection.execute(
-                    "SELECT COUNT(*) FROM jobs WHERE project_id=? AND status IN "
-                    "('queued','starting','running','cancelling') AND organization=?",
-                    (project_id, organization),
-                ).fetchone()[0]
-                if project_count >= self.max_active_jobs_per_project:
-                    raise QueueFullError("项目作业配额已满。")
-            job_id = uuid4().hex
-            connection.execute(
-                """INSERT INTO jobs (job_id,request,use_llm_agents,config_path,cwd,status,
-                    created_at,idempotency_key,parent_job_id,config_hash,owner,project_id,organization)
-                    VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
-                (
-                    job_id,
-                    request,
-                    int(use_llm_agents),
-                    str(config_path.resolve()),
-                    str(Path.cwd()),
-                    time.time(),
-                    idempotency_key,
-                    parent_job_id,
-                    sha256(config_path),
-                    owner,
-                    project_id,
-                    organization,
-                ),
+        input_record: tuple[str, str, int, str] | None = None
+        if input_file is not None:
+            relative = _normalize_artifact_path(input_file.path)
+            if not relative.startswith(_INPUT_PREFIX):
+                raise ValueError("作业输入必须位于 inputs/ 下。")
+            input_record = (
+                relative,
+                hashlib.sha256(input_file.content).hexdigest(),
+                len(input_file.content),
+                "application/octet-stream",
             )
+        resolved_config = str(config_path.resolve())
+        values = (
+            request,
+            use_llm_agents,
+            parent_job_id,
+            resolved_config,
+            owner,
+            project_id,
+            organization,
+            case_input_json,
+        )
+        upload_id: str | None = None
+        with ExitStack() as release:
+            while True:
+                with self.transaction() as connection:
+                    replay = self._replay_submission(
+                        connection, idempotency_key, values, input_record
+                    )
+                    if replay is not None:
+                        return replay
+                    # 接收后将源文件恢复到作业目录及独立运行目录。
+                    source_copies = 3 if upload_id is None else 2
+                    self._ensure_storage_quota(
+                        source_copies * input_record[2] if input_record else 0
+                    )
+                    self._ensure_queue_capacity(connection, max_queued, project_id, organization)
+                    if input_record is not None and upload_id is None:
+                        upload_id = self._pin_input_upload(connection, input_record[1])
+                    else:
+                        job_id = uuid4().hex
+                        connection.execute(
+                            """INSERT INTO jobs (
+                                job_id,request,use_llm_agents,config_path,cwd,status,created_at,
+                                idempotency_key,parent_job_id,config_hash,owner,project_id,
+                                organization,case_input_json)
+                                VALUES (?,?,?,?,?,'queued',?,?,?,?,?,?,?,?)""",
+                            (
+                                job_id,
+                                request,
+                                int(use_llm_agents),
+                                resolved_config,
+                                str(Path.cwd()),
+                                time.time(),
+                                idempotency_key,
+                                parent_job_id,
+                                sha256(config_path),
+                                owner,
+                                project_id,
+                                organization,
+                                case_input_json,
+                            ),
+                        )
+                        if input_record is not None:
+                            found = connection.execute(
+                                "SELECT 1 FROM input_uploads WHERE upload_id=? AND expires_at>?",
+                                (upload_id, time.time()),
+                            ).fetchone()
+                            if found is None:
+                                raise ArtifactTransferError("作业输入上传已超时，请重新提交。")
+                            self._register_job_artifacts(connection, job_id, [input_record])
+                        break
+                assert upload_id is not None and input_file is not None and input_record is not None
+                release.callback(self._release_input_upload, upload_id)
+                # 远端传输不持有 SQLite 写锁；保留标记防止对象被并发回收。
+                if self.artifacts.put_bytes(input_file.content) != input_record[1]:
+                    raise ArtifactTransferError("作业输入对象写入后完整性校验失败。")
         return self.get(job_id)
+
+    def _replay_submission(
+        self,
+        connection: sqlite3.Connection,
+        key: str | None,
+        values: tuple[str, bool, str | None, str, str, str, str, str | None],
+        input_record: tuple[str, str, int, str] | None,
+    ) -> dict[str, Any] | None:
+        if key is None:
+            return None
+        existing = connection.execute(
+            "SELECT * FROM jobs WHERE idempotency_key=?", (key,)
+        ).fetchone()
+        if existing is None:
+            return None
+        if (
+            existing["request"],
+            bool(existing["use_llm_agents"]),
+            existing["parent_job_id"],
+            existing["config_path"],
+            existing["owner"],
+            existing["project_id"],
+            existing["organization"],
+            existing["case_input_json"],
+        ) != values:
+            raise IdempotencyError("幂等键已用于不同请求。")
+        recorded = self._input_records(connection, str(existing["job_id"]))
+        expected = {input_record[0]: input_record[1]} if input_record is not None else {}
+        if recorded != expected:
+            raise IdempotencyError("幂等键已用于不同作业输入。")
+        return dict(existing)
+
+    def _ensure_queue_capacity(
+        self, connection: sqlite3.Connection, max_queued: int, project_id: str, organization: str
+    ) -> None:
+        count = connection.execute("SELECT COUNT(*) FROM jobs WHERE status='queued'").fetchone()[0]
+        if count >= max_queued:
+            raise QueueFullError("作业队列已满。")
+        if self.max_active_jobs_per_project is not None:
+            project_count = connection.execute(
+                "SELECT COUNT(*) FROM jobs WHERE project_id=? AND status IN "
+                "('queued','starting','running','cancelling') AND organization=?",
+                (project_id, organization),
+            ).fetchone()[0]
+            if project_count >= self.max_active_jobs_per_project:
+                raise QueueFullError("项目作业配额已满。")
+
+    @staticmethod
+    def _pin_input_upload(connection: sqlite3.Connection, digest: str) -> str:
+        now = time.time()
+        upload_id = uuid4().hex
+        connection.execute("DELETE FROM input_uploads WHERE expires_at<=?", (now,))
+        connection.execute(
+            "INSERT INTO input_uploads(upload_id,digest,expires_at) VALUES (?,?,?)",
+            (upload_id, digest, now + _INPUT_UPLOAD_LEASE_SECONDS),
+        )
+        return upload_id
+
+    def _release_input_upload(self, upload_id: str) -> None:
+        with self.transaction() as connection:
+            connection.execute("DELETE FROM input_uploads WHERE upload_id=?", (upload_id,))
 
     def storage_usage_bytes(self) -> int:
         """返回本地 Studio 工作目录内不跟随符号链接的文件总大小。"""
@@ -466,13 +619,14 @@ class JobStore:
                 total += path.stat().st_size
         return total
 
-    def _ensure_storage_quota(self) -> None:
+    def _ensure_storage_quota(self, projected_bytes: int = 0) -> None:
         if self.max_storage_bytes is None:
             return
         usage = self.storage_usage_bytes()
-        if usage > self.max_storage_bytes:
+        if usage + projected_bytes > self.max_storage_bytes:
             raise StorageQuotaError(
-                f"Studio 工作目录超过存储配额 {self.max_storage_bytes} 字节（当前 {usage} 字节）。"
+                f"Studio 工作目录超过存储配额 {self.max_storage_bytes} 字节"
+                f"（当前 {usage} 字节，预计再需 {projected_bytes} 字节）。"
             )
 
     def get(self, job_id: str) -> dict[str, Any]:
@@ -944,7 +1098,9 @@ class JobStore:
             )
         return {"items": items, "next_cursor": next_cursor, "has_more": has_more}
 
-    def cancel(self, job_id: str) -> None:
+    def cancel(self, job_id: str) -> bool:
+        """登记取消；返回此调用是否直接取消了排队中的作业。"""
+
         with self.transaction() as connection:
             row = connection.execute("SELECT status FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if row is None:
@@ -954,35 +1110,39 @@ class JobStore:
                     "UPDATE jobs SET status='cancelled',finished_at=? WHERE job_id=?",
                     (time.time(), job_id),
                 )
-            elif row[0] in ACTIVE:
+                return True
+            if row[0] in ACTIVE:
                 connection.execute("UPDATE jobs SET status='cancelling' WHERE job_id=?", (job_id,))
+            return False
 
     def prune_artifacts(self, *, older_than: float, apply: bool = False) -> list[str]:
-        """列出或删除没有作业引用且早于阈值的结果对象。
+        """列出或回收早于阈值且没有作业或上传引用的对象。"""
 
-        维护操作在数据库写事务内读取引用并检查活动作业，避免清理与终态提交交叉执行。
-        默认只返回候选摘要；删除必须显式传入 ``apply=True``，且由对象存储后端执行。
-        """
+        return prune_studio_artifacts(
+            self.database, self.artifacts, older_than=older_than, apply=apply
+        )
 
-        with self.transaction() as connection:
-            active = connection.execute(
-                "SELECT 1 FROM jobs WHERE status IN "
-                "('queued','starting','running','cancelling') LIMIT 1"
-            ).fetchone()
-            if active is not None:
-                raise RuntimeError("存在未终态 Studio 作业，拒绝清理结果对象。")
-            rows = connection.execute(
-                "SELECT result_hash FROM jobs WHERE result_hash IS NOT NULL"
-            ).fetchall()
-            artifact_rows = connection.execute("SELECT digest FROM job_artifacts").fetchall()
-            referenced = {str(row[0]) for row in [*rows, *artifact_rows]}
-            prune = getattr(self.artifacts, "prune_unreferenced", None)
-            if not callable(prune):
-                raise TypeError("对象存储后端不支持结果对象保留清理。")
-            return list(prune(referenced, older_than=older_than, apply=apply))
+    @staticmethod
+    def _input_records(connection: sqlite3.Connection, job_id: str) -> dict[str, str]:
+        return {
+            str(row[0]): str(row[1])
+            for row in connection.execute(
+                "SELECT path,digest FROM job_artifacts WHERE job_id=? AND path GLOB ?",
+                (job_id, _INPUT_PREFIX + "*"),
+            )
+        }
 
-    def _index_job_artifacts(self, connection: sqlite3.Connection, job_id: str) -> None:
-        """将作业目录中的可发布文件写入内容寻址存储并登记清单。"""
+    def write_job_manifest(self, job_id: str, status: str, details: dict[str, Any]) -> Path:
+        """将不可变输入与工作产物纳入同一清单，包括未启动即取消的作业。"""
+
+        with self.connect() as connection:
+            inputs = self._input_records(connection, job_id)
+        for relative in inputs:
+            self.materialize_artifact(job_id, relative)
+        return write_manifest(self.directory(job_id), status=status, details=details)
+
+    def _archive_job_artifacts(self, job_id: str) -> list[tuple[str, str, int, str]]:
+        """校验归档文件，返回可在终态事务中登记的路径、摘要、大小和媒体类型。"""
 
         directory = self.directory(job_id)
         directory.mkdir(parents=True, exist_ok=True)
@@ -997,10 +1157,15 @@ class JobStore:
                 }
             )
         records = [item for item in records if not str(item["path"]).endswith((".tmp", ".log"))]
-        connection.execute("DELETE FROM job_artifacts WHERE job_id=?", (job_id,))
-        created_at = time.time()
+        with self.connect() as connection:
+            inputs = self._input_records(connection, job_id)
+        archived: list[tuple[str, str, int, str]] = []
         for item in records:
             relative = _normalize_artifact_path(str(item["path"]))
+            if relative.startswith(_INPUT_PREFIX):
+                if inputs.get(relative) != item["sha256"]:
+                    raise ValueError(f"工作副本与作业输入摘要不一致：{relative}")
+                continue
             path = directory.joinpath(*relative.split("/"))
             if path.is_symlink() or not path.is_file():
                 continue
@@ -1009,12 +1174,26 @@ class JobStore:
             if digest != expected or path.stat().st_size != int(item["size"]):
                 raise ValueError(f"作业对象摘要不一致：{relative}")
             media_type = mimetypes.guess_type(relative)[0] or "application/octet-stream"
-            connection.execute(
-                """INSERT INTO job_artifacts
-                (job_id,path,digest,size,media_type,created_at)
-                VALUES (?,?,?,?,?,?)""",
-                (job_id, relative, digest, int(item["size"]), media_type, created_at),
-            )
+            archived.append((relative, digest, int(item["size"]), media_type))
+        return archived
+
+    @staticmethod
+    def _register_job_artifacts(
+        connection: sqlite3.Connection,
+        job_id: str,
+        archived: list[tuple[str, str, int, str]],
+    ) -> None:
+        # 更新终态产物时保留已经入队并可独立校验的输入引用。
+        connection.execute(
+            "DELETE FROM job_artifacts WHERE job_id=? AND path NOT GLOB ?",
+            (job_id, _INPUT_PREFIX + "*"),
+        )
+        created_at = time.time()
+        connection.executemany(
+            """INSERT INTO job_artifacts (job_id,path,digest,size,media_type,created_at)
+            VALUES (?,?,?,?,?,?)""",
+            [(job_id, *record, created_at) for record in archived],
+        )
 
     def list_artifacts(self, job_id: str) -> list[dict[str, Any]]:
         """返回作业对象的安全相对路径、摘要、大小和媒体类型。"""
@@ -1057,7 +1236,7 @@ class JobStore:
                 raise KeyError(job_id)
             if str(row["status"]) not in TERMINAL:
                 raise ValueError("只有终态作业可以登记对象。")
-            self._index_job_artifacts(connection, job_id)
+            self._register_job_artifacts(connection, job_id, self._archive_job_artifacts(job_id))
 
     def materialize_artifact(self, job_id: str, relative_path: str) -> Path:
         """校验并恢复一个作业对象到其受控工作目录。"""
@@ -1087,6 +1266,24 @@ class JobStore:
             raise ValueError("对象恢复后完整性校验失败。")
         return destination
 
+    @staticmethod
+    def _may_finish(
+        connection: sqlite3.Connection,
+        job_id: str,
+        token: str,
+        status: str,
+        require_unregistered: bool,
+    ) -> bool:
+        row = connection.execute(
+            "SELECT token,status,pid FROM jobs WHERE job_id=?", (job_id,)
+        ).fetchone()
+        if row is None or row["token"] != token or row["status"] not in ACTIVE:
+            return False
+        if require_unregistered and row["pid"] is not None:
+            return False
+        # 取消请求先进入数据库时，只有调度器能提交取消终态。
+        return row["status"] != "cancelling" or status == "cancelled"
+
     def finish(
         self,
         job_id: str,
@@ -1099,72 +1296,79 @@ class JobStore:
         resources: dict[str, float | int] | None = None,
         worker_exit_code: int | None = None,
         require_unregistered: bool = False,
+        record_evidence: bool = False,
     ) -> bool:
+        """准备结果和证据；在同一短事务登记对象引用并提交终态。"""
+
         if status not in TERMINAL:
             raise ValueError(status)
-        with self.transaction() as connection:
-            row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-            if row is None or row["token"] != token or row["status"] not in ACTIVE:
+        with self.connect() as connection:
+            if not self._may_finish(connection, job_id, token, status, require_unregistered):
                 return False
-            if require_unregistered and row["pid"] is not None:
-                return False
-            # 取消请求在事务中先于结果提交时，只有调度器确认进程结束才能确认取消。
-            if row["status"] == "cancelling" and status != "cancelled":
-                return False
-            result_hash = None
-            result_bytes = None
-            cpu_user_seconds = None
-            cpu_system_seconds = None
-            peak_rss_bytes = None
-            if resources is not None:
-                cpu_user_seconds = _nonnegative_float(resources.get("cpu_user_seconds"))
-                cpu_system_seconds = _nonnegative_float(resources.get("cpu_system_seconds"))
-                peak_rss_bytes = _nonnegative_int(resources.get("peak_rss_bytes"))
-            if worker_exit_code is not None and (
-                isinstance(worker_exit_code, bool)
-                or not isinstance(worker_exit_code, int)
-                or worker_exit_code < -(2**31)
-                or worker_exit_code > (2**32 - 1)
-            ):
-                raise ValueError("worker_exit_code 必须是带符号 32 位或 Windows 32 位退出码。")
-            if result is not None:
-                path = self.directory(job_id) / "result.json"
-                encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode(
-                    "utf-8"
-                )
-                if len(encoded) > self.max_result_bytes:
-                    path.unlink(missing_ok=True)
-                    result = None
-                    status = "failed"
-                    error = f"作业结果超过配置上限 {self.max_result_bytes} 字节。"
-                    error_code = "result_too_large"
-                else:
-                    atomic_json(path, result)
-                    result_bytes = path.stat().st_size
-                    if result_bytes > self.max_result_bytes:
-                        path.unlink(missing_ok=True)
-                        result = None
-                        status = "failed"
-                        error = f"作业结果超过配置上限 {self.max_result_bytes} 字节。"
-                        error_code = "result_too_large"
-                        result_bytes = None
-                    else:
-                        result_hash = sha256(path)
-                        self.artifacts.put_file(path)
-            if status == "succeeded" and self.max_storage_bytes is not None:
-                usage = self.storage_usage_bytes()
-                if usage > self.max_storage_bytes:
-                    status = "failed"
-                    error = (
-                        f"Studio 工作目录超过存储配额 {self.max_storage_bytes} 字节"
-                        f"（当前 {usage} 字节）。"
-                    )
-                    error_code = "storage_quota_exceeded"
-                    result = None
-                    result_hash = None
+        resources = resources or {}
+        cpu_user_seconds = _nonnegative_float(resources.get("cpu_user_seconds"))
+        cpu_system_seconds = _nonnegative_float(resources.get("cpu_system_seconds"))
+        peak_rss_bytes = _nonnegative_int(resources.get("peak_rss_bytes"))
+        if worker_exit_code is not None and (
+            isinstance(worker_exit_code, bool)
+            or not isinstance(worker_exit_code, int)
+            or not -(2**31) <= worker_exit_code <= 2**32 - 1
+        ):
+            raise ValueError("worker_exit_code 必须是带符号 32 位或 Windows 32 位退出码。")
+
+        directory = self.directory(job_id)
+        result_path = directory / "result.json"
+        result_bytes = None
+        if result is not None:
+            atomic_json(result_path, result)
+            result_bytes = result_path.stat().st_size
+            if result_bytes > self.max_result_bytes:
+                result_path.unlink()
+                result_bytes = None
+                status, error_code = "failed", "result_too_large"
+                error = f"作业结果超过配置上限 {self.max_result_bytes} 字节。"
+        if status == "succeeded" and self.max_storage_bytes is not None:
+            usage = self.storage_usage_bytes()
+            if usage > self.max_storage_bytes:
+                if result_bytes is not None:
+                    result_path.unlink()
                     result_bytes = None
-                    (self.directory(job_id) / "result.json").unlink(missing_ok=True)
-            self._index_job_artifacts(connection, job_id)
+                status, error_code = "failed", "storage_quota_exceeded"
+                error = (
+                    f"Studio 工作目录超过存储配额 {self.max_storage_bytes} 字节"
+                    f"（当前 {usage} 字节）。"
+                )
+
+        details: dict[str, Any] = {"job_id": job_id, "error_code": error_code, "error": error}
+        if worker_exit_code is not None:
+            details["worker_exit_code"] = worker_exit_code
+        result_hash = None
+        # 归档期间不持有写锁，心跳和取消请求可以继续提交。
+        try:
+            if record_evidence:
+                self.write_job_manifest(job_id, status, details)
+            archived = self._archive_job_artifacts(job_id)
+            if result_bytes is not None:
+                result_hash = next(
+                    (record[1] for record in archived if record[0] == "result.json"), None
+                )
+                if result_hash is None:
+                    raise ValueError("结果文件未登记到作业对象清单。")
+        except (ArtifactTransferError, OSError, ValueError) as exc:
+            # 归档失败保留本地证据，数据库不引用未完整归档的对象。
+            archived, result_hash, result_bytes = [], None, None
+            archive_error = f"作业产物归档失败：{public_value(str(exc), sanitize_paths=True)}"
+            status = "failed" if status == "succeeded" else status
+            error_code = error_code or "artifact_archive_failed"
+            error = f"{error}；{archive_error}" if error else archive_error
+            if record_evidence:
+                details.update(error_code=error_code, error=error, archive_error=archive_error)
+                write_manifest(directory, status=status, details=details)
+
+        with self.transaction() as connection:
+            if not self._may_finish(connection, job_id, token, status, require_unregistered):
+                return False
+            self._register_job_artifacts(connection, job_id, archived)
             connection.execute(
                 """UPDATE jobs SET status=?,finished_at=?,error=?,error_code=?,
                 result_hash=?,result_bytes=?,cpu_user_seconds=?,cpu_system_seconds=?,
@@ -1185,18 +1389,35 @@ class JobStore:
             )
             return True
 
+    @staticmethod
+    def _input_kind(case_input_json: str | None) -> Literal["text", "case", "cad"]:
+        if case_input_json is None:
+            return "text"
+        # 旧结构化案例没有 kind；损坏的正文由 worker 或重试入口拒绝。
+        try:
+            document = json.loads(case_input_json)
+        except json.JSONDecodeError:
+            return "case"
+        return "cad" if isinstance(document, dict) and document.get("kind") == "cad" else "case"
+
     def payload(self, job: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:
         result = None
         if include_result and job["result_hash"]:
             path = self.directory(job["job_id"]) / "result.json"
             digest = str(job["result_hash"])
-            if not self.artifacts.verify(digest):
-                raise ValueError("作业结果对象缺失或完整性校验失败。")
-            if not path.is_file():
+            if path.is_file():
+                if not self.artifacts.verify(digest):
+                    raise ValueError("作业结果对象缺失或完整性校验失败。")
+            else:
+                # get_file 校验用于恢复的字节，不需要先完整下载一次做校验。
                 self.artifacts.get_file(digest, path)
-            if not path.is_file() or sha256(path) != digest:
-                raise ValueError("作业结果文件缺失或完整性校验失败。")
-            result = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                content = path.read_bytes()
+            except FileNotFoundError as exc:
+                raise ValueError("作业结果文件缺失。") from exc
+            if hashlib.sha256(content).hexdigest() != digest:
+                raise ValueError("作业结果文件完整性校验失败。")
+            result = json.loads(content)
         with self.connect() as connection:
             events = [
                 json.loads(row[0])
@@ -1218,6 +1439,7 @@ class JobStore:
                 )
             },
             "use_llm_agents": bool(job["use_llm_agents"]),
+            "input_kind": self._input_kind(job.get("case_input_json")),
             "owner": job["owner"],
             "project_id": job["project_id"],
             "organization": job["organization"],

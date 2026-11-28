@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "test": "vitest run",
-    "test:browser": "node e2e/studio_browser_quality.mjs"
+    "test:browser": "python ../../scripts/run_studio_browser.py"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",

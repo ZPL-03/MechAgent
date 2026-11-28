@@ -1,20 +1,22 @@
 import { useI18n } from "../i18n/LocaleProvider";
 import { handleTabKeyDown } from "../lib/tabs";
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 import { Copy, Download, FileText, Layers3 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { RENDER_MODES } from "../lib/constants";
+import { firstErrorNode } from "../lib/stages";
 import {
   taskModelLabel,
-  taskRelativeError,
+  referenceErrorItem,
   taskResultValue,
   taskStatus,
 } from "../lib/results";
 import type {
-  StudioInspectionResponse,
+  StudioInputMode,
   StudioRunResponse,
   TaskSummary,
+  VisualizationFrameIndex,
 } from "../types";
 import { CompactEmpty } from "./common";
 
@@ -22,21 +24,39 @@ type StepState = "upcoming" | "current" | "done" | "failed";
 
 export function WorkflowStepper({
   request,
-  inspection,
+  inputMode,
+  ready,
   inspectionRunning,
   running,
   result,
 }: {
   request: string;
-  inspection: StudioInspectionResponse | null;
+  inputMode: StudioInputMode;
+  ready: boolean;
   inspectionRunning: boolean;
   running: boolean;
   result: StudioRunResponse | null;
 }) {
   const { t } = useI18n();
   const hasRequest = request.trim().length > 0;
-  const ready = inspection?.ready ?? false;
-  const hasResult = Boolean(result);
+  // 历史作业与当前输入草稿独立；完成的作业不受草稿预检状态影响。
+  const errorStage = result?.success === false ? firstErrorNode(result.summary) : null;
+  const rejectedInput = errorStage === "planner" || errorStage === "designer";
+  let preflight: StepState = "upcoming";
+  let execution: StepState = "upcoming";
+  if (result) {
+    if (result.success) {
+      preflight = execution = "done";
+    } else if (rejectedInput) {
+      preflight = "failed";
+    } else {
+      execution = "failed";
+    }
+  } else {
+    if (ready) preflight = "done";
+    else if (!running && (hasRequest || inspectionRunning)) preflight = "current";
+    if (running) execution = "current";
+  }
   const steps: Array<{
     key: string;
     label: string;
@@ -46,44 +66,33 @@ export function WorkflowStepper({
     {
       key: "input",
       label: t("输入需求"),
-      hint: t("自然语言工程请求"),
-      state: hasRequest ? "done" : "current",
+      hint: t(inputMode === "cad" ? "CAD 文件" : inputMode === "case" ? "案例 JSON" : "自然语言工程请求"),
+      state: hasRequest ? "done" : result || running ? "upcoming" : "current",
     },
     {
       key: "preflight",
       label: t("运行前预检"),
-      hint: t("能力识别与缺参诊断"),
-      state: inspectionRunning
-        ? "current"
-        : ready
-          ? "done"
-          : hasRequest
-            ? "current"
-            : "upcoming",
+      hint: t(inputMode === "cad" ? "拓扑与面确认" : inputMode === "case" ? "模型、网格与分析步" : "能力识别与缺参诊断"),
+      state: preflight,
     },
     {
       key: "run",
       label: t("运行求解"),
       hint: t("网格、求解与后处理"),
-      state: running ? "current" : hasResult ? "done" : "upcoming",
+      state: execution,
     },
     {
       key: "result",
       label: t("结果与报告"),
       hint: t("3D 场量、验收与报告"),
-      state: hasResult
-        ? result?.success
-          ? "done"
-          : "failed"
-        : running
-          ? "current"
-          : "upcoming",
+      state: result ? (result.success ? "done" : "failed") : "upcoming",
     },
   ];
   return (
     <ol className="workflow-stepper" aria-label={t("仿真工作流进度")}>
       {steps.map((step, index) => (
-        <li className={`stepper-item is-${step.state}`} key={step.key}>
+        <li className={`stepper-item is-${step.state}`} key={step.key}
+          aria-current={step.state === "current" ? "step" : undefined}>
           <span className="stepper-index" aria-hidden="true">
             {index + 1}
           </span>
@@ -100,7 +109,47 @@ export function WorkflowStepper({
   );
 }
 
+export function ViewportFrameBar({
+  frames, frame, onSelect, message, retry,
+}: {
+  frames: VisualizationFrameIndex[];
+  frame: VisualizationFrameIndex | undefined;
+  onSelect: (id: number) => void;
+  message?: string | null;
+  retry?: () => void;
+}) {
+  const { t } = useI18n();
+  const id = useId();
+  if (!frame && !message) return null;
+  function label(entry: VisualizationFrameIndex) {
+    if (entry.role === "final") return t("最终结果");
+    const step = entry.step_name
+      ? t("分析步 {0}：{1}", entry.step ?? "—", entry.step_name)
+      : t("分析步 {0}", entry.step ?? "—");
+    const increment = entry.role === "initial" ? t("初始帧") : t("增量 {0}", entry.increment ?? "—");
+    const time = entry.total_time == null ? "" : ` · t=${Number(entry.total_time.toPrecision(7))}`;
+    return `${step} · ${increment}${time}`;
+  }
+  return (
+    <div className="viewport-frame-bar">
+      {frame && (
+        <div className="viewport-frame-picker">
+          <label htmlFor={id}>{t("分析帧")}</label>
+          <select id={id} value={frame.id} onChange={(event) => onSelect(Number(event.target.value))}>
+            {frames.map((entry) => <option value={entry.id} key={entry.id}>{label(entry)}</option>)}
+          </select>
+        </div>
+      )}
+      {message && <span className="viewport-frame-status" role="status">{t(message)}</span>}
+      {retry && <button type="button" className="secondary-action" onClick={retry}>{t("重试")}</button>}
+    </div>
+  );
+}
+
 export function ViewportPanel({
+  cadPreview,
+  cadSelectable,
+  onReturnToResult,
   selectedTask,
   tasks,
   selectedTaskIndex,
@@ -112,6 +161,9 @@ export function ViewportPanel({
   onDownload,
   children,
 }: {
+  cadPreview: boolean;
+  cadSelectable: boolean;
+  onReturnToResult?: () => void;
   selectedTask: TaskSummary | null;
   tasks: TaskSummary[];
   selectedTaskIndex: number;
@@ -132,18 +184,23 @@ export function ViewportPanel({
             <span className="panel-title-icon" aria-hidden="true">
               <Layers3 size={18} />
             </span>
-            <h2>{t("结果视口")}</h2>
+            <h2 id="viewport-title">{t(cadPreview ? "CAD 曲面预览" : "结果视口")}</h2>
           </div>
-          <p>{t(selectedTask?.title ?? "等待仿真任务")}</p>
+          {!cadPreview && <p>{t(selectedTask?.title ?? "等待仿真任务")}</p>}
         </div>
-        <TaskTabs
+        {onReturnToResult && <button type="button" className="secondary-action" onClick={onReturnToResult}>
+          {t("查看作业结果")}
+        </button>}
+        {!cadPreview && <TaskTabs
           tasks={tasks}
           selectedIndex={selectedTaskIndex}
           onSelect={onSelectTask}
-        />
+        />}
       </div>
 
-      <div className="viewport-toolbar">
+      {cadPreview ? (
+        cadSelectable && <p className="cad-preview-help">{t("点选面，或在面清单中定位并指定用途。")}</p>
+      ) : <div className="viewport-toolbar">
         <div
           className="view-tabs"
           role="tablist"
@@ -162,7 +219,7 @@ export function ViewportPanel({
                 aria-controls="viewport-tabpanel"
                 tabIndex={index === renderModeIndex ? 0 : -1}
                 aria-selected={index === renderModeIndex}
-                title={mode.caption}
+                title={t(mode.caption)}
                 onClick={() => onSelectRenderMode(index)}
               >
                 <Icon aria-hidden="true" size={15} />
@@ -181,13 +238,13 @@ export function ViewportPanel({
         >
           <Download aria-hidden="true" size={17} />
         </button>
-      </div>
+      </div>}
 
       <div
         className="visual-canvas"
-        role="tabpanel"
+        role={cadPreview ? "region" : "tabpanel"}
         id="viewport-tabpanel"
-        aria-labelledby={`view-tab-${RENDER_MODES[renderModeIndex]?.key ?? "geometry"}`}
+        aria-labelledby={cadPreview ? "viewport-title" : `view-tab-${RENDER_MODES[renderModeIndex]?.key ?? "geometry"}`}
       >
         {children}
       </div>
@@ -284,7 +341,7 @@ export function ReportPanel({
             {result.report}
           </ReactMarkdown>
         ) : (
-          <CompactEmpty text={t("运行后显示可发布的 Markdown 工程报告。")} />
+          <CompactEmpty text={t("运行后显示工程报告。")} />
         )}
       </div>
     </section>
@@ -310,7 +367,7 @@ function ResultMatrix({
         <span>{t("任务")}</span>
         <span>{t("模型")}</span>
         <span>{t("主结果")}</span>
-        <span>{t("相对误差")}</span>
+        <span>{t("参考误差")}</span>
         <span>{t("状态")}</span>
       </div>
       <div className="result-matrix-rows">
@@ -328,7 +385,7 @@ function ResultMatrix({
               <span>{task.task_id || `TASK_${index + 1}`}</span>
               <span>{taskModelLabel(task)}</span>
               <span>{taskResultValue(task)}</span>
-              <span>{taskRelativeError(task)}</span>
+              <span>{referenceErrorItem(task.solver_result).value}</span>
               <strong>{t(status.label)}</strong>
             </button>
           );

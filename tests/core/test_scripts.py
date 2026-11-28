@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,6 +25,7 @@ from scripts import (
     run_benchmarks,
     run_calculix_multistep,
     run_llm_smoke,
+    run_multistep,
     run_natural_language_cases,
     sign_release,
     studio_http_smoke,
@@ -30,7 +33,9 @@ from scripts import (
 )
 
 from mechagent.config import MechAgentConfig, OutputSettings
-from mechagent.core.validation import BenchmarkResult
+from mechagent.core.models import CoordinateSystem, SimulationCase
+from mechagent.core.results import attach_case_result_fields
+from mechagent.core.validation import BenchmarkResult, tc05_model_params
 from mechagent.evidence import verify_manifest
 
 
@@ -54,6 +59,7 @@ def test_studio_http_smoke_verifies_independent_process_and_writes_manifest(tmp_
         result["checks"][name]
         for name in (
             "database_checkpoint",
+            "scoped_session",
             "expiry_returned",
             "expiry_preserved_on_patch",
             "expired_key_revoked",
@@ -62,6 +68,89 @@ def test_studio_http_smoke_verifies_independent_process_and_writes_manifest(tmp_
         )
     )
     assert verify_manifest(Path(result["manifest"])) == []
+
+
+def test_studio_http_gate_fails_on_error_after_successful_checks(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    request = studio_http_smoke._request
+
+    def fail_audit(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any], dict[str, str]]:
+        if str(args[0]).endswith("audit?project_id=*"):
+            raise OSError("审计请求连接中断。")
+        return request(*args, **kwargs)
+
+    monkeypatch.setattr(studio_http_smoke, "_request", fail_audit)
+    result = studio_http_smoke.run_smoke(tmp_path / "interrupted-http")
+    assert result["status"] == "failed"
+    assert result["error"] == "审计请求连接中断。"
+    assert all(result["checks"].values())
+    assert result["manifest_errors"] == []
+
+
+def test_structured_field_check_reports_all_steps_and_matches_node_labels() -> None:
+    nodes = {"1": [0.0, 0.0, 0.0], "2": [10.0, 0.0, 0.0]}
+    left = {
+        "full": {"1": [0.0, 0.0, 0.0], "2": [1.0, 0.0, 0.0]},
+        "unload": dict.fromkeys(nodes, [0.0, 0.0, 0.0]),
+    }
+    right = {
+        "full": {"2": [1.03, 0.0, 0.0], "1": [0.0, 0.0, 0.0]},
+        "unload": {"1": [0.0, 0.0, 1e-11], "2": [0.0, 0.0, 0.0]},
+    }
+    report = studio_http_smoke._compare_structured_fields(left, right, nodes=nodes)
+    assert report["status"] == "failed"
+    assert report["steps"]["full"]["max_difference_node"] == "2"
+    assert report["steps"]["full"]["max_difference_mm"] == pytest.approx(0.03)
+    assert report["steps"]["full"]["max_difference_position_mm"] == [10.0, 0.0, 0.0]
+    assert report["steps"]["full"]["difference_vector_mm"] == pytest.approx([-0.03, 0.0, 0.0])
+    assert report["steps"]["unload"]["status"] == "passed"
+    del right["full"]["1"]
+    with pytest.raises(RuntimeError, match="节点不一致"):
+        studio_http_smoke._compare_structured_fields(left, right)
+
+
+def test_solid_reaction_history_requires_matching_compiled_support_and_solution_frame() -> None:
+    case = tc05_model_params().to_simulation_case()
+    step = case.load_steps[0]
+    constraints = {(10, 1), (10, 3)}
+    nodes = {10: (0.0, 0.0, 0.0), 11: (1.0, 2.0, 3.0)}
+    deck = b"*NSET, NSET=root\n10\n*BOUNDARY\nroot, 1, 1, 0.\n10, 3, 3, 0.\n*STEP\n"
+    points = {str(label): list(point) for label, point in nodes.items()}
+    source: dict[str, Any] = {
+        "coordinate_system": CoordinateSystem().model_dump(mode="json"),
+        "units": {"length": "mm"},
+        "mesh_nodes": points,
+        "nodes": points,
+        "field_history": [
+            {
+                "step_index": step.sequence,
+                "frame_index": 1,
+                "frame_role": "solution",
+                "total_time": step.duration,
+                "reaction_force": {
+                    "location": "node",
+                    "unit": "N",
+                    "components": ["RF1", "RF2", "RF3"],
+                    "values": {"10": [0.0, 0.0, 0.0]},
+                },
+            }
+        ],
+    }
+    history = studio_http_smoke._solid_reaction_history(case, deck, source, nodes, constraints)
+    comparison = studio_http_smoke._compare_solid_reactions(history, history)
+    assert comparison["status"] == "passed"
+    assert comparison["steps"][step.step_id]["expected_dofs"] == 2
+    delayed = replace(history.frames[step.step_id], total_time=step.duration + 0.25)
+    with pytest.raises(RuntimeError, match="反力帧不对应"):
+        studio_http_smoke._compare_solid_reactions(
+            history, replace(history, frames={step.step_id: delayed})
+        )
+    with pytest.raises(RuntimeError, match="区域映射不一致"):
+        studio_http_smoke._solid_reaction_history(case, deck, source, nodes, {(10, 1)})
+    source["nodes"] = {**points, "10": [0.1, 0.0, 0.0]}
+    with pytest.raises(RuntimeError, match="支承节点 10"):
+        studio_http_smoke._solid_reaction_history(case, deck, source, nodes, constraints)
 
 
 def test_abaqus_license_audit_writes_redacted_pass_manifest(
@@ -251,6 +340,36 @@ def test_verify_release_resolves_repository_relative_artifacts(tmp_path: Path) -
     assert verify_release.load_manifest(manifest, root=tmp_path)["version"] == "1.2.3"
 
 
+def test_release_download_requires_every_manifest_asset(tmp_path: Path) -> None:
+    # 发布下载目录不保留构建路径；每项已签名摘要仍必须对应一个实际文件。
+    artifact = tmp_path / "mechagent-python-runtime-audit.json"
+    artifact.write_text('{"dependencies": []}', encoding="utf-8")
+    manifest = tmp_path / "mechagent-release-manifest.json"
+    record = {
+        "path": f"dist/{artifact.name}",
+        "size": artifact.stat().st_size,
+        "sha256": verify_release._sha256(artifact),
+    }
+    document = {
+        "schemaVersion": "mechagent.release-manifest.v1",
+        "version": "1.2.3",
+        "provenance": {"source": {"gitDirty": False}},
+        "artifacts": [record],
+    }
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    assert verify_release.load_manifest(manifest, layout="download") == document
+    with pytest.raises(FileNotFoundError, match=artifact.name):
+        verify_release.load_manifest(manifest)
+    artifact.unlink()
+    with pytest.raises(FileNotFoundError, match=artifact.name):
+        verify_release.load_manifest(manifest, layout="download")
+    artifact.write_text('{"dependencies": []}', encoding="utf-8")
+    document["artifacts"] = [record, {**record, "path": f"other/{artifact.name}"}]
+    manifest.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ValueError, match="重复的资产文件名"):
+        verify_release.load_manifest(manifest, layout="download")
+
+
 def test_release_manifest_can_bind_commit_and_version(tmp_path: Path) -> None:
     artifact = tmp_path / "package.whl"
     artifact.write_bytes(b"package")
@@ -335,136 +454,89 @@ def test_verify_release_invokes_keyless_cosign_with_identity(
     assert "--certificate-identity" in commands[0]
 
 
-def test_abaqus_multistep_summary_requires_all_steps_and_fields() -> None:
-    frame_fields = {
-        "U": {"values": {"1": 1.0}},
-        "S": {"values": {"1@ip1": 1.0}},
-        "E": {"values": {"1@ip1": 1.0}},
-        "EVOL": {"values": {"1": 1.0}},
-        "SENER": {"values": {"1@ip1": 1.0}},
-        "RF": {"values": {"1": [0.0, 1.0, 0.0]}},
-        "ENER": {"values": {"ALLIE": 1.0}},
-    }
-    result = {
-        "success": True,
-        "nodes": {"1": [0.0, 0.0, 0.0]},
-        "fields": {
-            "displacement": {"values": {"1": 1.0}},
-            "stress": {"values": {"1@ip1": 1.0}},
-            "strain": {"values": {"1@ip1": 1.0}},
-            "volume": {"values": {"1": 1.0}},
-            "strain_energy_density": {"values": {"1@ip1": 1.0}},
-            "reaction_force": {"values": {"1": [0.0, 1.0, 0.0]}},
-            "energy": {"values": {"ALLIE": 1.0}},
-        },
-        "requested_fields": {
-            "displacement": {"values": {"1": 1.0}},
-            "stress_sxx": {"values": {"1@ip1": 1.0}},
-            "strain": {"values": {"1@ip1": 1.0}},
-            "volume": {"values": {"1": 1.0}},
-            "strain_energy_density": {"values": {"1@ip1": 1.0}},
-            "reaction_force": {"values": {"1": [0.0, 1.0, 0.0]}},
-            "energy": {"values": {"ALLIE": 1.0}},
-        },
-        "step_results": [
+def _two_step_odb_result() -> tuple[SimulationCase, dict[str, Any]]:
+    case = run_multistep.multistep_case("abaqus")
+    raw_steps: list[dict[str, Any]] = []
+    history: list[dict[str, Any]] = []
+    for step, scale in ((1, 1.0), (2, 0.5)):
+        frames = []
+        for increment, factor in ((0, 0.0 if step == 1 else 1.0), (1, scale)):
+            fields = {
+                "displacement": {"unit": "mm", "values": {"2": [0.0, -14.88095 * factor, 0.0]}},
+                "stress": {"unit": "MPa", "values": {"1": [187.5 * factor, 0.0, 0.0]}},
+                "strain": {"values": {"1": [0.001 * factor, 0.0, 0.0]}},
+                "volume": {"unit": "mm^3", "values": {"1": 800000.0}},
+                "strain_energy_density": {"unit": "N/mm^2", "values": {"1": 0.01 * factor**2}},
+                "reaction_force": {"unit": "N", "values": {"1": [0.0, 1000.0 * factor, 0.0]}},
+                "energy": {"unit": "N*mm", "values": {"ALLIE": 7440.476 * factor**2}},
+            }
+            metadata = {
+                "frame_index": increment,
+                "total_time": float(step - 1 + increment),
+                "frame_role": "initial" if increment == 0 else "solution",
+            }
+            frames.append({**metadata, "fields": fields})
+            history.append({**metadata, "step_name": f"step-{step}", **fields})
+        raw_steps.append(
             {
-                "fields": {
-                    "displacement": {},
-                    "stress_sxx": {},
-                    "strain": {},
-                    "volume": {},
-                    "strain_energy_density": {},
-                    "reaction_force": {},
-                    "energy": {},
-                }
-            },
-            {
-                "fields": {
-                    "displacement": {},
-                    "stress_sxx": {},
-                    "strain": {},
-                    "volume": {},
-                    "strain_energy_density": {},
-                    "reaction_force": {},
-                    "energy": {},
-                }
-            },
-        ],
-        "field_history": [{}, {}, {}, {}],
-        "steps": [
-            {
-                "name": "step-1",
-                "fields": {
-                    "U": {"values": {"1": 1.0}},
-                    "S": {"values": {"1@ip1": 1.0}},
-                    "E": {"values": {"1@ip1": 1.0}},
-                    "EVOL": {"values": {"1": 1.0}},
-                    "SENER": {"values": {"1@ip1": 1.0}},
-                    "RF": {"values": {"1": [0.0, 1.0, 0.0]}},
-                    "ENER": {"values": {"ALLIE": 1.0}},
-                },
-                "frames": [{"fields": frame_fields}, {"fields": frame_fields}],
+                "name": f"step-{step}",
+                "frames": frames,
                 "history": {
-                    "ALLIE": [[0.0, 0.0]],
-                    "ALLSE": [[0.0, 0.0]],
-                    "ALLWK": [[0.0, 0.0]],
-                    "ALLPD": [[0.0, 0.0]],
+                    name: [[0, 0], [1, 1]] for name in ("ALLIE", "ALLSE", "ALLWK", "ALLPD")
                 },
-            },
-            {
-                "name": "step-2",
-                "fields": {
-                    "U": {"values": {"1": 1.0}},
-                    "S": {"values": {"1@ip1": 1.0}},
-                    "E": {"values": {"1@ip1": 1.0}},
-                    "EVOL": {"values": {"1": 1.0}},
-                    "SENER": {"values": {"1@ip1": 1.0}},
-                    "RF": {"values": {"1": [0.0, 1.0, 0.0]}},
-                    "ENER": {"values": {"ALLIE": 1.0}},
-                },
-                "frames": [{"fields": frame_fields}, {"fields": frame_fields}],
-                "history": {
-                    "ALLIE": [[0.0, 0.0]],
-                    "ALLSE": [[0.0, 0.0]],
-                    "ALLWK": [[0.0, 0.0]],
-                    "ALLPD": [[0.0, 0.0]],
-                },
-            },
-        ],
-        "output_files": ["case.com", "case.inp"],
-        "field_json": "case.fields.json",
-        "odb": "case.odb",
-    }
-
-    summary = run_abaqus_multistep._summary(result, "digest")
-
-    assert summary["status"] == "passed"
-    assert summary["input"] == "case.inp"
-    assert summary["requested_field_counts"] == {
-        "displacement": 1,
-        "stress_sxx": 1,
-        "strain": 1,
-        "volume": 1,
-        "strain_energy_density": 1,
-        "reaction_force": 1,
-        "energy": 1,
-    }
+            }
+        )
+    result = attach_case_result_fields(
+        {
+            "success": True,
+            "solver_version": "2023",
+            "nodes": {"1": [0.0, 0.0, 0.0], "2": [1000.0, 0.0, 0.0]},
+            "fields": raw_steps[-1]["frames"][-1]["fields"],
+            "field_history": history,
+            "steps": raw_steps,
+        },
+        case,
+    )
+    return case, result
 
 
-def test_calculix_multistep_case_declares_native_field_locations() -> None:
-    case = run_calculix_multistep._case_for_calculix()
-    locations = {field.name: field.location for field in case.result_fields}
+@pytest.mark.parametrize(
+    "defect", ["step", "raw_frame", "requested_field", "selected_frame", "history"]
+)
+def test_multistep_evidence_rejects_incomplete_frame_records(defect: str) -> None:
+    case, result = _two_step_odb_result()
+    assert run_multistep.summarize(result, case, "abaqus")["status"] == "passed"
+    if defect == "step":
+        result["steps"][0] = None
+    elif defect == "raw_frame":
+        result["steps"][0]["frames"][0] = None
+    elif defect == "requested_field":
+        result["requested_fields"]["displacement"]["values"] = {}
+    elif defect == "selected_frame":
+        result["step_results"][0]["frames"].append({"frame_index": None})
+    else:
+        result["field_history"][0] = None
+    assert run_multistep.summarize(result, case, "abaqus")["status"] == "failed"
 
-    assert locations == {
-        "displacement": "node",
-        "stress_sxx": "node",
-        "strain": "node",
-        "volume": "element",
-        "strain_energy_density": "element",
-        "reaction_force": "node",
-        "energy": "element",
-    }
-    assert all(step.result_fields == list(locations) for step in case.load_steps)
+
+@pytest.mark.parametrize(
+    ("run", "args"),
+    [
+        (run_abaqus_multistep.main, ["--abaqus", "abaqus"]),
+        (run_calculix_multistep.main, ["--calculix", "ccx"]),
+        (run_backend_comparison.main, ["--calculix", "ccx", "--abaqus", "abaqus"]),
+    ],
+)
+def test_solver_evidence_entrypoints_refuse_to_overwrite_results(
+    tmp_path: Path, run: Callable[[list[str]], int], args: list[str]
+) -> None:
+    original = tmp_path / "result.json"
+    original.write_text("retained result", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        run([*args, "--output-dir", str(tmp_path)])
+    assert exc.value.code == 2
+    assert original.read_text(encoding="utf-8") == "retained result"
+    assert list(tmp_path.iterdir()) == [original]
 
 
 def test_backend_comparison_script_writes_verifiable_manifest(
@@ -662,9 +734,24 @@ def test_run_benchmarks_script_writes_independent_evidence_manifest(
     assert verify_manifest(manifest) == []
 
 
-def test_run_natural_language_cases_uses_configured_output_dir(
+@pytest.mark.parametrize(
+    ("reference_required", "reference_status", "equilibrium_status", "expected_exit"),
+    [
+        (True, "passed", "passed", 0),
+        (True, "passed", "failed", 1),
+        (True, "passed", "unverified", 1),
+        (True, "unverified", "passed", 1),
+        (False, "unverified", "passed", 0),
+        (False, "unverified", "failed", 1),
+    ],
+)
+def test_run_natural_language_cases_requires_equilibrium_and_applicable_reference(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
+    reference_required: bool,
+    reference_status: str,
+    equilibrium_status: str,
+    expected_exit: int,
 ) -> None:
     output_dir = tmp_path / "runs"
     config = MechAgentConfig(output=OutputSettings(output_dir=output_dir))
@@ -679,7 +766,12 @@ def test_run_natural_language_cases_uses_configured_output_dir(
                         "geometry": {"type": "beam"},
                         "loads": [{"type": "force"}],
                     },
-                    "solver_result": {"passed": True},
+                    "solver_result": {
+                        "success": True,
+                        "verification_status": reference_status,
+                        "reference": 0.5 if reference_status == "passed" else None,
+                        "equilibrium": {"status": equilibrium_status},
+                    },
                 }
             ],
             "report_path": "report.md",
@@ -708,16 +800,23 @@ def test_run_natural_language_cases_uses_configured_output_dir(
                 geometry_type="beam",
                 load_type="force",
                 model_case_id="STATIC-BEAM",
+                reference_required=reference_required,
             )
         ],
     )
 
     result = run_natural_language_cases.main(["--config", str(tmp_path / "config.yaml")])
 
-    assert result == 0
+    assert result == expected_exit
     assert captured["output_dir"] == output_dir / "natural_language_cases"
-    assert (output_dir / "natural_language_cases" / "results.json").is_file()
-    assert (output_dir / "natural_language_cases" / "manifest.json").is_file()
+    evidence_dir = output_dir / "natural_language_cases"
+    rows = json.loads((evidence_dir / "results.json").read_text(encoding="utf-8"))
+    manifest = json.loads((evidence_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert rows[0]["solver_success"] is True
+    assert rows[0]["verification_status"] == reference_status
+    assert rows[0]["equilibrium"]["status"] == equilibrium_status
+    assert rows[0]["passed"] is (expected_exit == 0)
+    assert manifest["status"] == ("passed" if expected_exit == 0 else "failed")
 
 
 def test_run_natural_language_cases_records_case_failure_in_manifest(

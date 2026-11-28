@@ -14,7 +14,11 @@ from mechagent.orchestrator.evaluation import (
     ResultEvaluator,
     evaluate_structural_static_result,
 )
-from mechagent.orchestrator.intent import SimulationIntent
+from mechagent.orchestrator.intent import (
+    RequestInputError,
+    SimulationIntent,
+    missing_fields_from_message,
+)
 from mechagent.orchestrator.static_parser import (
     detect_static_geometry_type,
     detect_static_missing_fields,
@@ -354,7 +358,7 @@ register_capability(
             "多孔薄板提供 hole_count 以及 hole_1_radius、hole_1_center_x、"
             "hole_1_center_y 等编号字段；"
             "槽孔薄板提供 slot_length、slot_width、slot_center_x 和 slot_center_y；"
-            "实体使用 dimensions.length/width/height、C3D8R 单元、root 固定，"
+            "实体使用 dimensions.length/width/height、C3D8 或 C3D8R 单元、root 固定，"
             "载荷为 end_face 轴向压力或端面合力。"
         ),
         model_case_ids=(
@@ -443,17 +447,11 @@ def _missing_fields_from_parser(
 ) -> list[str]:
     try:
         parser(request)
+    except RequestInputError as exc:
+        return list(exc.missing_fields)
     except ValueError as exc:
-        return _extract_missing_fields(str(exc))
+        return missing_fields_from_message(str(exc))
     return []
-
-
-def _extract_missing_fields(message: str) -> list[str]:
-    marker = "缺少必要参数:"
-    if marker not in message:
-        return []
-    tail = message.split(marker, 1)[1].strip().rstrip("。")
-    return [item for item in tail.split("、") if item]
 
 
 def _capability_request_segments(

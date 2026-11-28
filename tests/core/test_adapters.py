@@ -23,11 +23,11 @@ from mechagent.core.adapters import (
     CalculiXInpMesher,
 )
 from mechagent.core.adapters.calculix import (
-    _map_calculix_loads_to_result_nodes,
-    _merge_frd_history,
+    _element_volumes,
+    _parse_element_blocks,
     _parse_frd_data_line,
-    _result_element_volumes,
 )
+from mechagent.core.adapters.calculix_forces import read_cload_steps
 from mechagent.core.exceptions import SolverError
 from mechagent.core.executor import (
     AbstractJobExecutor,
@@ -43,6 +43,7 @@ from mechagent.core.models import (
     AnalysisType,
     BCSpec,
     BCType,
+    ElementType,
     GeometrySpec,
     GeometryType,
     LoadSpec,
@@ -200,7 +201,7 @@ def test_calculix_result_aliases_use_input_node_coordinates(tmp_path: Path) -> N
     assert extracted["nodes"]["2"] == [100.0, 0.0, 0.0]
 
 
-def test_calculix_extracts_reaction_and_energy_fields(tmp_path: Path) -> None:
+def test_calculix_extracts_external_force_and_energy_fields(tmp_path: Path) -> None:
     input_file = tmp_path / "fields.inp"
     input_file.write_text("*NODE\n1, 0, 0, 0\n*ELEMENT, TYPE=B31\n1, 1, 1\n", encoding="utf-8")
     frd_file = tmp_path / "fields.frd"
@@ -229,36 +230,77 @@ def test_calculix_extracts_reaction_and_energy_fields(tmp_path: Path) -> None:
         SolverResult(success=True, wall_time=0.0, output_files=[input_file, frd_file])
     )
 
-    assert extracted["fields"]["reaction_force"]["values"]["1"] == [0.0, 0.0, 12.5]
-    assert extracted["fields"]["energy"]["values"]["1"] == 2.5
-    assert extracted["fields"]["strain_energy_density"]["values"]["1"] == 2.5
+    external = extracted["fields"]["external_force"]
+    assert external["values"]["1"] == [0.0, 0.0, 12.5]
+    assert external["source"] == "FORC"
+    assert "reaction_force" not in extracted["fields"]
+    assert "energy" not in extracted["fields"]
+    assert extracted["fields"]["strain_energy_density"] == {
+        "location": "node",
+        "unit": "N/mm^2",
+        "values": {"1": 2.5},
+    }
     assert extracted["fields"]["strain"]["values"]["1"] == [1.0, 2.0, 3.0]
     assert extracted["fields"]["volume"]["values"]["1"] == 4.0
 
 
-def test_calculix_normalizes_forc_with_generated_cload(tmp_path: Path) -> None:
-    input_file = tmp_path / "fields.inp"
+def test_calculix_unload_clears_loads_only_with_explicit_replacement(tmp_path: Path) -> None:
+    input_file = tmp_path / "solid.inp"
+    load = "*STEP\n*STATIC\n1., 1.\n*CLOAD, OP=NEW\n2, 1, 4000.\n*END STEP\n"
+    unload = "*STEP\n*STATIC\n1., 1.\n*CLOAD, OP=NEW\n*END STEP\n"
+    input_file.write_text(load + unload + load, encoding="utf-8")
+
+    assert read_cload_steps(input_file) == [{2: (4000.0, 0.0, 0.0)}, {}, {2: (4000.0, 0.0, 0.0)}]
+
+    input_file.write_text(load + unload.replace("*CLOAD, OP=NEW\n", ""), encoding="utf-8")
+    with pytest.raises(ValueError, match="OP=NEW"):
+        read_cload_steps(input_file)
+
+
+@pytest.mark.parametrize("fault", [None, "topology", "force_coverage", "intermediate"])
+def test_calculix_separates_supported_shell_forces_from_native_forc(
+    tmp_path: Path, fault: str | None
+) -> None:
+    input_file = tmp_path / "shell.inp"
     input_file.write_text(
-        "\n".join(
-            [
-                "*NODE",
-                "1, 0, 0, 0",
-                "*STEP",
-                "*CLOAD",
-                "1, 3, 2.5",
-                "*NODE FILE",
-                "U, RF",
-                "*END STEP",
-            ]
-        ),
+        "*HEADING\nMechAgent static plate\n"
+        "*NODE\n1, 0, 0, 0\n2, 27.123456, 0, 0\n3, 0, 8, 0\n"
+        "*ELEMENT, TYPE=S3, ELSET=EALL\n1, 1, 2, 3\n"
+        "*NSET, NSET=EDGE\n1, 2\n*BOUNDARY\nEDGE, 3, 3, 0.\n"
+        "*STEP\n*STATIC\n1., 1.\n*CLOAD, OP=NEW\n1, 3, -2.\n2, 3, -2.\n3, 3, -6.\n"
+        "*NODE FILE\nU, RF\n*END STEP\n",
         encoding="utf-8",
     )
-    frd_file = tmp_path / "fields.frd"
+    expansion = input_file.with_suffix(".12d")
+    expansion.write_text(
+        ' ELEMENT 1 with label "S3      " and with nodes:\n'
+        f" {'2' if fault == 'topology' else '1'} 2 3\n"
+        '  is expanded into a "C3D6  L " element with topology:\n  4 7 10 6 9 12\n',
+        encoding="utf-8",
+    )
+    # 节点 2 的 FRD 坐标经过舍入；节点 3 只有外力，不参与支撑合力。
+    coordinates = ((4, 0, 0), (6, 0, 0), (7, 27.1235, 0), (9, 27.1235, 0), (10, 0, 8), (12, 0, 8))
+    time = 0.5 if fault == "intermediate" else 1.0
+    frd_file = input_file.with_suffix(".frd")
     frd_file.write_text(
         "\n".join(
             [
+                "    2C",
+                *(
+                    _frd_disp_line(label, x, y, -1.0 if index % 2 == 0 else 1.0)
+                    for index, (label, x, y) in enumerate(coordinates)
+                ),
+                " -3",
+                "    1PSTEP 1 1 1",
+                f"  100CL  101{time:12.9f}",
                 " -4  FORC        4    1",
-                _frd_disp_line(1, 0.0, 0.0, 12.5),
+                *(
+                    _frd_disp_line(label, 0.0, 0.0, value)
+                    for label, value in zip(
+                        (4, 6, 7, 9, 10, 12), (1.5, 1.5, 1.5, 1.5, -3, -3), strict=True
+                    )
+                    if fault != "force_coverage" or label != 9
+                ),
                 " -3",
             ]
         ),
@@ -267,34 +309,22 @@ def test_calculix_normalizes_forc_with_generated_cload(tmp_path: Path) -> None:
     adapter = CalculiXAdapter(SolverConfig(work_dir=tmp_path))
 
     extracted = adapter.extract_results(
-        SolverResult(success=True, wall_time=0.0, output_files=[input_file, frd_file])
+        SolverResult(success=True, wall_time=0.0, output_files=[input_file, frd_file, expansion])
     )
 
-    assert extracted["fields"]["reaction_force"]["values"]["1"] == [0.0, 0.0, 10.0]
-    assert extracted["fields"]["reaction_force"]["source"] == "FORC - generated CLOAD"
-
-
-def test_calculix_maps_loads_to_expanded_shell_and_beam_nodes() -> None:
-    shell = _map_calculix_loads_to_result_nodes(
-        {"1": (0.0, 0.0, -4.0)},
-        {1: (0.0, 0.0, 0.0)},
-        {"top": (0.0, 0.0, 2.5), "bottom": (0.0, 0.0, -2.5)},
-    )
-    beam = _map_calculix_loads_to_result_nodes(
-        {"1": (0.0, -4.0, 0.0)},
-        {1: (0.0, 0.0, 0.0), 2: (10.0, 0.0, 0.0)},
-        {
-            "1a": (0.0, -1.0, -1.0),
-            "1b": (0.0, 1.0, 1.0),
-            "2a": (10.0, -1.0, -1.0),
-        },
-    )
-
-    assert shell == {"top": (0.0, 0.0, -2.0), "bottom": (0.0, 0.0, -2.0)}
-    assert beam == {
-        "1a": (0.0, -2.0, 0.0),
-        "1b": (0.0, -2.0, 0.0),
-    }
+    fields = extracted["fields"]
+    assert fields["external_force"]["values"]["10"] == [0.0, 0.0, -3.0]
+    if fault is not None:
+        assert "reaction_force" not in fields
+        assert fields["external_force"]["reaction_unavailable"]
+    else:
+        assert fields["reaction_force"]["values"]["7"] == [0.0, 0.0, 2.5]
+        assert fields["reaction_force"]["values"]["10"] == [0.0, 0.0, 0.0]
+        assert fields["reaction_force"]["balance_basis"] == {
+            "applied_resultant": [0.0, 0.0, -10.0],
+            "reaction_resultant": [0.0, 0.0, 10.0],
+            "reference_force_n": 10.0,
+        }
 
 
 def test_calculix_reconstructs_hex_element_volume_when_frd_has_no_evol(tmp_path: Path) -> None:
@@ -614,38 +644,96 @@ def test_calculix_frd_data_line_parser_accepts_common_numeric_formats() -> None:
     assert _parse_frd_data_line(" no node") is None
 
 
-def test_calculix_frd_history_aligns_sparse_fields_by_analysis_step() -> None:
-    history = _merge_frd_history(
-        displacement_frames=[
-            {1: (1.0, 0.0, 0.0)},
-            {1: (2.0, 0.0, 0.0)},
-        ],
-        displacement_steps=[1, 2],
-        stress_frames=[{1: (20.0, 0.0, 0.0, 0.0, 0.0, 0.0)}],
-        stress_steps=[2],
-        strain_frames=[],
-        strain_steps=[],
-        volume_frames=[],
-        volume_steps=[],
-        reaction_frames=[],
-        reaction_steps=[],
-        energy_frames=[],
-        energy_steps=[],
+def test_calculix_frd_history_keeps_missing_frames_and_final_field_gaps(tmp_path: Path) -> None:
+    frd = tmp_path / "case.frd"
+    frd.write_text(
+        "\n".join(
+            [
+                "    1PSTEP 1 1 1",
+                " -4  DISP        4    1",
+                _frd_disp_line(1, 1.0, 0.0, 0.0),
+                " -3",
+                "    1PSTEP 2 3 1",
+                " -4  DISP        4    1",
+                _frd_disp_line(1, 3.0, 0.0, 0.0),
+                " -3",
+                "    1PSTEP 3 3 1",
+                " -4  STRESS      6    1",
+                " -1         1 2.00000E+01 0.00000E+00 0.00000E+00"
+                " 0.00000E+00 0.00000E+00 0.00000E+00",
+                " -3",
+                "    1PSTEP 4 1 2",
+                " -4  DISP        4    1",
+                _frd_disp_line(1, 4.0, 0.0, 0.0),
+                " -3",
+            ]
+        ),
+        encoding="utf-8",
     )
-
+    adapter = CalculiXAdapter(SolverConfig(work_dir=tmp_path))
+    result = adapter.extract_results(SolverResult(success=True, wall_time=0.0, output_files=[frd]))
+    history = result["field_history"]
     assert [(item["step_index"], item["frame_index"]) for item in history] == [
         (1, 1),
+        (1, 3),
         (2, 1),
     ]
-    assert set(history[0]) == {"step_index", "frame_index", "frame_role", "displacement"}
-    assert set(history[1]) == {
-        "step_index",
-        "frame_index",
-        "frame_role",
-        "displacement",
-        "stress",
-    }
+    assert "stress" not in history[0]
     assert history[1]["stress"]["values"] == {"1": [20.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+    assert [frame["frame_index"] for frame in result["steps"][0]["frames"]] == [1, 3]
+    assert "stress" not in result["fields"]
+
+
+def test_calculix_dat_total_energy_matches_explicit_increment(tmp_path: Path) -> None:
+    frd = tmp_path / "case.frd"
+    frd.write_text(
+        "\n".join(
+            line
+            for increment in (1, 2)
+            for line in (
+                f"    1PSTEP {increment} {increment} 1",
+                " -4  ENER        1    1",
+                " -1         1 2.50000E+00",
+                " -3",
+            )
+        ),
+        encoding="utf-8",
+    )
+    dat = tmp_path / "case.dat"
+    dat.write_text(
+        "       S T E P       1\n       INCREMENT     2\n"
+        " total internal energy for set EALL and time  0.1000000E+01\n\n  5.000000E+02\n",
+        encoding="utf-8",
+    )
+    adapter = CalculiXAdapter(SolverConfig(work_dir=tmp_path))
+    result = adapter.extract_results(
+        SolverResult(success=True, wall_time=0.0, output_files=[frd, dat])
+    )
+    assert "energy" not in result["field_history"][0]
+    assert result["field_history"][1]["energy"] == {
+        "location": "global",
+        "unit": "N*mm",
+        "source": "DAT ELSE EALL TOTALS=ONLY",
+        "values": {"internal_energy": 500.0},
+    }
+    assert result["fields"]["energy"] == result["field_history"][1]["energy"]
+
+
+@pytest.mark.parametrize(
+    ("adapter_type", "increments", "reason"),
+    [(CalculiXAdapter, 2, "单个求解增量"), (AbaqusAdapter, 101, "最多支持 100")],
+)
+def test_linear_static_adapter_rejects_unsupported_increment_count(
+    tmp_path: Path,
+    adapter_type: type[AbaqusAdapter] | type[CalculiXAdapter],
+    increments: int,
+    reason: str,
+) -> None:
+    case = SimulationCase.from_model_params(tc01_model_params(), provenance_confidence=1.0)
+    case.load_steps = [LoadStepSpec(increments=increments)]
+    with pytest.raises(SolverError, match=reason):
+        adapter_type(SolverConfig(work_dir=tmp_path)).run_case(case)
+    assert not list(tmp_path.glob("*.inp"))
 
 
 def test_calculix_reconstructs_beam_element_volume_from_section(tmp_path: Path) -> None:
@@ -671,7 +759,8 @@ def test_calculix_reconstructs_beam_element_volume_from_section(tmp_path: Path) 
         encoding="utf-8",
     )
 
-    volumes = _result_element_volumes([input_file], nodes)
+    lines = input_file.read_text(encoding="utf-8").splitlines()
+    volumes = _element_volumes(lines, nodes, _parse_element_blocks(lines))
 
     assert volumes == {1: pytest.approx(60.0)}
 
@@ -700,8 +789,9 @@ def test_calculix_reconstructs_quadratic_shell_volume_from_corner_nodes(tmp_path
         encoding="utf-8",
     )
 
-    volumes = _result_element_volumes(
-        [input_file],
+    lines = input_file.read_text(encoding="utf-8").splitlines()
+    volumes = _element_volumes(
+        lines,
         {
             1: (0.0, 0.0, 0.0),
             2: (2.0, 0.0, 0.0),
@@ -712,6 +802,7 @@ def test_calculix_reconstructs_quadratic_shell_volume_from_corner_nodes(tmp_path
             7: (1.0, 3.0, 0.0),
             8: (0.0, 1.5, 0.0),
         },
+        _parse_element_blocks(lines),
     )
 
     assert volumes == {1: pytest.approx(3.0)}
@@ -732,7 +823,7 @@ def test_calculix_run_case_preserves_all_requested_fields_and_steps(tmp_path: Pa
         ),
         ResultFieldSpec(name="strain", quantity="E", location="node"),
         ResultFieldSpec(name="volume", quantity="EVOL", location="element", unit="mm^3"),
-        ResultFieldSpec(name="energy", quantity="ENER", location="element", unit="N*mm"),
+        ResultFieldSpec(name="energy", quantity="ENER", location="global", unit="N*mm"),
     ]
     case = SimulationCase.from_model_params(
         params, raw_request="CalculiX multi-step field contract", provenance_confidence=1.0
@@ -778,7 +869,10 @@ def test_calculix_run_case_preserves_all_requested_fields_and_steps(tmp_path: Pa
         "energy",
     }
     assert result["fields"]["volume"]["values"]
-    assert result["fields"]["energy"]["values"]
+    first_energy, second_energy = (
+        frame["energy"]["values"]["internal_energy"] for frame in result["field_history"]
+    )
+    assert second_energy == pytest.approx(first_energy * 0.25, rel=1.0e-4)
     assert all(
         set(step["fields"])
         == {
@@ -1095,6 +1189,28 @@ def test_calculix_inp_mesher_generates_solid_calculix_mesh(tmp_path: Path) -> No
     assert failed.success is False
     assert failed.error_message is not None
     assert "缺少几何尺寸字段: height" in failed.error_message
+
+
+@pytest.mark.parametrize("adapter_type", [CalculiXAdapter, AbaqusAdapter])
+def test_solid_solver_compiles_the_declared_hexahedral_formulation(
+    tmp_path: Path, adapter_type: type[CalculiXAdapter] | type[AbaqusAdapter]
+) -> None:
+    params = tc03_model_params()
+    params.mesh.element_type = ElementType.C3D8
+    solver = adapter_type(SolverConfig(work_dir=tmp_path))
+    generated = solver.generate_input(params).read_text(encoding="utf-8").splitlines()
+    assert {kind for kind, _ in _parse_element_blocks(generated)} == {"C3D8"}
+
+    meshed = CalculiXInpMesher(MeshConfig(work_dir=tmp_path, seed_size=10.0)).generate(params)
+    assert meshed.success and meshed.mesh_file is not None
+    assert meshed.metadata["element_type"] == "C3D8"
+    params.mesh_file = meshed.mesh_file
+    native = solver.generate_input(params).read_text(encoding="utf-8").splitlines()
+    assert _parse_element_blocks(generated) == _parse_element_blocks(native)
+
+    params.mesh.element_type = ElementType.C3D8R
+    with pytest.raises(SolverError, match="单元类型与案例声明 C3D8R 不一致"):
+        solver.generate_input(params)
 
 
 def test_calculix_inp_mesher_rejects_unimplemented_local_size_fields(tmp_path: Path) -> None:

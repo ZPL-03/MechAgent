@@ -31,6 +31,7 @@ dependencies = [
   "langgraph>=0.2",
   "httpx>=0.27,<1",
   "fastapi>=0.115,<1",
+  "starlette>=0.49.1,<2",
   "uvicorn>=0.30,<1",
   "psutil>=6,<8",
 ]
@@ -43,6 +44,8 @@ dev = [
   "types-PyYAML>=6",
   "build>=1.2",
   "pip-audit>=2.9,<3",
+  "numpy>=1.26,<3",
+  "scipy>=1.14,<2",
   "tomli>=2.0; python_version < '3.11'",
 ]
 docs = [

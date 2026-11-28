@@ -136,30 +136,11 @@ def _merge_capability_diagnostics(
     capability: SimulationCapability,
     text: str,
 ) -> SimulationIntent:
-    capability_intent = capability.build_intent(text)
-    missing_fields = _merge_missing_fields(
-        capability_intent.missing_fields,
-        intent.missing_fields,
+    # LLM 选择能力；字段、物理类型和缺参均以该能力的确定性诊断为准。
+    local = capability.build_intent(text)
+    return local.model_copy(
+        update={"confidence": min(local.confidence, intent.confidence), "source": "llm"}
     )
-    confidence = intent.confidence if not missing_fields else min(intent.confidence, 0.75)
-    return intent.model_copy(
-        update={
-            "analysis_type": intent.analysis_type or capability.analysis_type,
-            "physics_domain": intent.physics_domain or capability.physics_domain,
-            "geometry_type": intent.geometry_type or capability_intent.geometry_type,
-            "missing_fields": missing_fields,
-            "confidence": confidence,
-            "source": "llm",
-        }
-    )
-
-
-def _merge_missing_fields(primary: list[str], secondary: list[str]) -> list[str]:
-    merged: list[str] = []
-    for field in (*primary, *secondary):
-        if field not in merged:
-            merged.append(field)
-    return merged
 
 
 def _supported_capability_titles() -> str:

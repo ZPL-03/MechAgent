@@ -26,6 +26,8 @@ from mechagent.core.models.geometry import (
 from mechagent.core.models.params import (
     AnalysisSpec,
     BCSpec,
+    CADCurvePairSpec,
+    CADPartitionSpec,
     CompositeSpec,
     GeometrySpec,
     LoadSpec,
@@ -33,6 +35,9 @@ from mechagent.core.models.params import (
     MeshSizeFieldSpec,
     MeshSpec,
     ModelParams,
+    StructuredRootRefinement,
+    StructuredSectionDivisions,
+    StructuredSectionEdgeRefinement,
 )
 
 __all__ = [
@@ -47,6 +52,8 @@ __all__ = [
     "LoadSpec",
     "LoadType",
     "MaterialSpec",
+    "CADCurvePairSpec",
+    "CADPartitionSpec",
     "MaterialType",
     "MeshSizeFieldSpec",
     "MeshSpec",
@@ -63,5 +70,8 @@ __all__ = [
     "SimulationCase",
     "SolverControl",
     "StiffenerType",
+    "StructuredRootRefinement",
+    "StructuredSectionDivisions",
+    "StructuredSectionEdgeRefinement",
     "UnitSystem",
 ]

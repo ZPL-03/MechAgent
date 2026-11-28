@@ -2,9 +2,36 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from collections.abc import Sequence
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
+
+RequestInputCode = Literal[
+    "missing_required_inputs", "invalid_required_inputs", "ambiguous_request"
+]
+
+
+class RequestInputError(ValueError):
+    """未通过自然语言执行校验的输入及其诊断类别。"""
+
+    def __init__(
+        self, code: RequestInputCode, message: str, missing_fields: Sequence[str] = ()
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.missing_fields = tuple(missing_fields)
+
+    @classmethod
+    def missing(cls, title: str, fields: Sequence[str]) -> RequestInputError:
+        return cls("missing_required_inputs", f"{title}缺少必要参数: {'、'.join(fields)}。", fields)
+
+
+def missing_fields_from_message(message: str) -> list[str]:
+    """读取能力扩展以 ValueError 文本提供的缺参字段。"""
+
+    _, _, tail = message.partition("缺少必要参数:")
+    return [field for field in tail.strip().rstrip("。").split("、") if field]
 
 
 class SimulationIntent(BaseModel):

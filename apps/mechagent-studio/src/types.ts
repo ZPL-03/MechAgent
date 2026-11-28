@@ -17,6 +17,29 @@ export interface StudioHealth {
   static_ready: boolean;
 }
 
+export type StudioRole = "admin" | "runner" | "viewer";
+
+export interface StudioScope {
+  organization: string;
+  project_id: string;
+}
+
+export interface StudioSession {
+  auth_required: boolean;
+  subject: string;
+  organization: string;
+  roles: StudioRole[];
+  projects: string[];
+  scope: (StudioScope & { can_submit: boolean }) | null;
+}
+
+export interface StudioArtifact {
+  path: string;
+  size: number;
+  sha256: string;
+  media_type: string;
+}
+
 export interface StudioDiagnosticCheck {
   key: string;
   label: string;
@@ -116,18 +139,37 @@ export interface EquilibriumReport {
   reason?: string | null;
 }
 
-export interface SolverResult {
-  success?: boolean;
-  model_case_id?: string;
+export type VerificationStatus = "passed" | "failed" | "unverified";
+
+export interface ReferenceEvaluation {
   quantity?: string;
   unit?: string;
   predicted?: number | null;
   reference?: number | null;
   relative_error?: number | null;
   tolerance?: number | null;
+  absolute_error?: number | null;
+  absolute_tolerance?: number | null;
+  verification_status?: VerificationStatus;
+  reference_reason?: string | null;
+}
+
+export interface StepEvaluation extends ReferenceEvaluation {
+  step_id: string;
+  sequence: number;
+  increment: number;
+  total_time: number | null;
+  equilibrium: EquilibriumReport;
+}
+
+export interface SolverResult extends ReferenceEvaluation {
+  success?: boolean;
+  model_case_id?: string;
+  verification_step?: string | null;
   passed?: boolean;
-  verification_status?: string;
   equilibrium?: EquilibriumReport | null;
+  case_verification_status?: VerificationStatus | null;
+  step_evaluations?: StepEvaluation[];
   solver?: string;
   solver_llm_trace?: AgentTrace | null;
   output_files?: string[];
@@ -187,18 +229,67 @@ export interface Visualization {
   svg: string;
   caption: string;
   scene?: VisualizationScene | null;
+  archive?: VisualizationArchive;
+}
+
+export interface NativeFrameSlice {
+  artifact: string;
+  offset: number;
+  length: number;
+  field_keys: string[];
+}
+
+export interface VisualizationFrameIndex {
+  id: number;
+  step?: number;
+  step_name?: string | null;
+  increment?: number;
+  role: "initial" | "solution" | "final";
+  total_time?: number | null;
+  artifact: string | null;
+  field_keys: string[];
+  native_fields?: NativeFrameSlice;
+}
+
+export interface VisualizationArchive {
+  schema_version: number;
+  mesh_artifact: string;
+  mesh_sha256: string;
+  frames: VisualizationFrameIndex[];
+  diagnostic: string | null;
+}
+
+export interface VisualizationSceneField {
+  key: string;
+  name: string;
+  unit: string;
+  kind: string;
+  min: number;
+  max: number;
+  source?: "frd_node" | "frd_section" | "odb_node" | "solver_node";
+}
+
+export interface VisualizationFrame {
+  schema_version: number;
+  id: number;
+  mesh_sha256: string;
+  displacements: Array<[number, number, number]> | null;
+  fields: Array<VisualizationSceneField & { values: number[] }>;
+  deformation_scale: number;
+  deformed_bounds: VisualizationScene["bounds"]["deformed"];
 }
 
 export interface VisualizationSceneNode {
   id: number;
   position: [number, number, number];
-  displacement: [number, number, number];
-  scalar: number;
+  displacement?: [number, number, number];
+  scalar?: number;
   fields?: Record<string, number>;
 }
 
 export interface VisualizationSceneElement {
   id: number;
+  type?: string;
   nodes: number[];
 }
 
@@ -232,20 +323,8 @@ export interface VisualizationScene {
   };
   nodes: VisualizationSceneNode[];
   elements: VisualizationSceneElement[];
-  scalar: {
-    name: string;
-    unit: string;
-    min: number;
-    max: number;
-  };
-  fields?: Array<{
-    key: string;
-    name: string;
-    unit: string;
-    kind: string;
-    min: number;
-    max: number;
-  }>;
+  scalar?: Pick<VisualizationSceneField, "name" | "unit" | "min" | "max">;
+  fields?: VisualizationSceneField[];
   loads?: VisualizationLoad[];
   boundary_conditions?: VisualizationBoundaryCondition[];
   deformation_scale: number;
@@ -271,6 +350,8 @@ export interface VisualizationScene {
     reference: number | null;
     relative_error: number | null;
     tolerance: number | null;
+    absolute_error?: number | null;
+    absolute_tolerance?: number | null;
     passed: boolean;
     verification_status: string;
   };
@@ -297,7 +378,98 @@ export interface StudioProgressEvent {
   timestamp: string;
 }
 
+export type StudioCaseSolver = "calculix" | "abaqus";
+export type StudioInputMode = "text" | "case" | "cad";
+export type CADFormat = "step" | "iges" | "brep";
+export interface CADSourceIdentity { format: CADFormat; sha256: string; topology_digest: string }
+
+export interface CADSurfacePreview {
+  schema_version: 1;
+  vertices: Array<[number, number, number]>;
+  faces: Record<string, Array<[number, number, number]>>;
+}
+
+export interface CADPreview {
+  source: CADSourceIdentity;
+  geometry: {
+    bbox_min: [number, number, number];
+    bbox_max: [number, number, number];
+    solid_count: number;
+    face_count: number;
+    volume: number;
+    topology_entities: Array<{
+      stable_id: string;
+      dimension: number;
+      center: [number, number, number];
+      measure: number;
+    }>;
+    parts: Array<{ part_id: string; face_ids: string[]; volume: number }>;
+    region_candidates: Array<{ name: string; status: string; topology_ids: string[] }>;
+  };
+  solve_blockers: string[];
+  surface?: CADSurfacePreview | null;
+  surface_diagnostic?: string | null;
+}
+
+export interface CADMaterial { E: number; nu: number; rho: number }
+
+export interface StaticLoadStep {
+  step_id: string;
+  sequence: number;
+  load_scale: number;
+  duration: number;
+  increments?: number;
+  output_interval?: number;
+}
+
+export interface CADJobSubmission {
+  content_base64: string;
+  case: {
+    case_id: string;
+    source: CADSourceIdentity;
+    material: CADMaterial;
+    cad_partition?: { materials: Record<string, CADMaterial | null>; shared_face_ids: string[] };
+    element_type: "C3D4" | "C3D10";
+    seed_size: number;
+    fixed_faces: string[];
+    loaded_faces: string[];
+    load: { type: "force" | "normal_pressure"; magnitude: number; direction?: [number, number, number] };
+    load_steps?: StaticLoadStep[];
+    solver: StudioCaseSolver;
+  };
+}
+
+export interface StudioCaseSubmission {
+  case: Record<string, unknown>;
+  solver: StudioCaseSolver;
+}
+
+export interface StudioCaseInspection {
+  ready: boolean;
+  case_id: string;
+  solver: StudioCaseSolver;
+  mesh: {
+    element_type: string;
+    node_count: number;
+    element_count: number;
+    quality?: { min_edge_ratio: number; threshold: number };
+    section_divisions?: { y: number; z: number };
+    section_edge_refinement?: {
+      y_layers: number;
+      z_layers: number;
+      y_offset?: number;
+      z_offset?: number;
+      min_y_layer_size_mm: number;
+      min_z_layer_size_mm: number;
+    };
+    root_refinement?: { refined_depth_mm: number; refined_layer_size_mm: number };
+  };
+  output_budget?: { estimated_frames: number; node_frame_limit: number; estimated_node_frames: number };
+  steps: StaticLoadStep[];
+}
+
 export interface StudioJobResponse {
+  input_kind?: StudioInputMode;
   job_id: string;
   status: StudioJobStatus;
   request: string;
@@ -310,6 +482,7 @@ export interface StudioJobResponse {
   error: string | null;
   error_code?: string | null;
   worker_exit_code?: number | null;
+  artifacts?: StudioArtifact[];
   events: StudioProgressEvent[];
 }
 

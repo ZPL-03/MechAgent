@@ -10,7 +10,9 @@ import gmsh
 
 from mechagent.core.mesher import AbstractMesher, MeshResult
 from mechagent.core.models import GeometryType, ModelParams
+from mechagent.core.models.geometry import STRUCTURED_HEXAHEDRA
 from mechagent.core.paths import safe_file_stem
+from mechagent.core.structured_hex import plan_structured_model, structured_hex_inp_lines
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,8 @@ class CalculiXInpMesher(AbstractMesher):
             MeshResult(success=True, ...)
         """
 
+        if model_params.mesh.translated_curve_pairs:
+            return MeshResult(success=False, error_message="calculix-inp 不支持 CAD 边配对。")
         if model_params.mesh.local_size_fields:
             return MeshResult(
                 success=False,
@@ -125,14 +129,26 @@ class CalculiXInpMesher(AbstractMesher):
         )
 
     def _generate_solid_mesh(self, model_params: ModelParams) -> MeshResult:
+        element_type = model_params.mesh.element_type
+        if element_type not in STRUCTURED_HEXAHEDRA:
+            return MeshResult(success=False, error_message="规则实体网格使用 C3D8 或 C3D8R 单元。")
         case_id = safe_file_stem(model_params.case_id, "solid_mesh")
         mesh_file = self.config.work_dir / f"{case_id}_mesh.inp"
-        dimensions = model_params.geometry.dimensions
-        length = dimensions["length"]
-        width = dimensions["width"]
-        height = dimensions["height"]
-        nodes, hexes = _regular_solid_mesh(length, width, height, self.config.seed_size)
-        _write_calculix_c3d8_mesh(mesh_file, nodes, hexes)
+        # 显式布局的轴向层数由案例决定；普通网格器调用仍可指定全局尺寸。
+        seed_size = (
+            model_params.mesh.seed_size
+            if model_params.mesh.has_structured_layout
+            else self.config.seed_size
+        )
+        try:
+            plan = plan_structured_model(model_params, seed_size=seed_size)
+        except ValueError as exc:
+            return MeshResult(success=False, error_message=str(exc))
+        nodes, hexes = plan.build()
+        mesh_file.write_text(
+            "\n".join([*structured_hex_inp_lines(nodes, hexes, element_type=element_type), ""]),
+            encoding="utf-8",
+        )
         quality = _structured_hex_quality_metrics(nodes, hexes)
         return MeshResult(
             success=True,
@@ -140,9 +156,10 @@ class CalculiXInpMesher(AbstractMesher):
             quality=quality,
             metadata={
                 "format": "calculix_mesh_inp",
-                "element_type": "C3D8R",
+                "element_type": element_type.value,
                 "source": "structured_hex",
-                "seed_size_mm": self.config.seed_size,
+                "seed_size_mm": seed_size,
+                **plan.layout_metadata(),
                 "node_count": len(nodes),
                 "element_count": len(hexes),
                 "quality_metric": "min_edge_ratio",
@@ -563,7 +580,7 @@ def _structured_hex_quality_metrics(
     nodes: dict[int, tuple[float, float, float]],
     hexes: list[tuple[int, int, int, int, int, int, int, int]],
 ) -> dict[str, float]:
-    """Return edge-isotropy metrics for the structured C3D8R mesh.
+    """计算规则六面体的边长比例与各向同性指标。
 
     ``min_edge_ratio`` is the minimum ratio of the shortest to longest edge in
     an element. It is dimensionless, bounded by ``(0, 1]`` for valid elements,
@@ -741,60 +758,3 @@ def _point_to_horizontal_slot_distance(
     right = slot_center_x + straight_length / 2.0
     closest_x = min(max(point_x, left), right)
     return math.hypot(point_x - closest_x, point_y - slot_center_y)
-
-
-def _regular_solid_mesh(
-    length: float,
-    width: float,
-    height: float,
-    seed_size: float,
-) -> tuple[
-    dict[int, tuple[float, float, float]], list[tuple[int, int, int, int, int, int, int, int]]
-]:
-    nx = max(1, int(round(length / seed_size)))
-    ny = max(1, int(round(width / seed_size)))
-    nz = max(1, int(round(height / seed_size)))
-
-    def node_id(i: int, j: int, k: int) -> int:
-        return k * (ny + 1) * (nx + 1) + j * (nx + 1) + i + 1
-
-    nodes: dict[int, tuple[float, float, float]] = {}
-    hexes: list[tuple[int, int, int, int, int, int, int, int]] = []
-    for k in range(nz + 1):
-        z = height * k / nz
-        for j in range(ny + 1):
-            y = width * j / ny
-            for i in range(nx + 1):
-                nodes[node_id(i, j, k)] = (length * i / nx, y, z)
-
-    for k in range(nz):
-        for j in range(ny):
-            for i in range(nx):
-                hexes.append(
-                    (
-                        node_id(i, j, k),
-                        node_id(i + 1, j, k),
-                        node_id(i + 1, j + 1, k),
-                        node_id(i, j + 1, k),
-                        node_id(i, j, k + 1),
-                        node_id(i + 1, j, k + 1),
-                        node_id(i + 1, j + 1, k + 1),
-                        node_id(i, j + 1, k + 1),
-                    )
-                )
-    return nodes, hexes
-
-
-def _write_calculix_c3d8_mesh(
-    path: Path,
-    nodes: dict[int, tuple[float, float, float]],
-    hexes: list[tuple[int, int, int, int, int, int, int, int]],
-) -> None:
-    lines = ["*NODE"]
-    for node_id, point in sorted(nodes.items()):
-        x, y, z = point
-        lines.append(f"{node_id}, {x:.12g}, {y:.12g}, {z:.12g}")
-    lines.append("*ELEMENT, TYPE=C3D8R, ELSET=EALL")
-    for element_id, element_nodes in enumerate(hexes, start=1):
-        lines.append(f"{element_id}, {', '.join(str(node) for node in element_nodes)}")
-    path.write_text("\n".join([*lines, ""]), encoding="utf-8")

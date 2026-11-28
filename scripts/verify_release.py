@@ -8,8 +8,8 @@ import json
 import re
 import shutil
 import subprocess
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Literal
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -18,13 +18,14 @@ def load_manifest(
     path: Path,
     *,
     root: Path | None = None,
+    layout: Literal["build", "download"] = "build",
     expected_commit: str | None = None,
     expected_version: str | None = None,
 ) -> dict[str, Any]:
     """读取并校验发布清单记录的所有本地 artifact。
 
-    清单中的 artifact 路径相对于构建根目录；未显式提供根目录时，兼容性地
-    使用清单所在目录。发布工作流必须传入仓库根目录。
+    构建目录使用清单的相对路径；下载目录使用唯一资产文件名。两种布局
+    核对同一份签名清单，根目录默认是清单所在目录。
     """
 
     if not path.is_file():
@@ -54,25 +55,41 @@ def load_manifest(
         raise ValueError("发布清单必须包含 artifact。")
     resolved_root = (root or path.parent).resolve()
     seen: set[str] = set()
+    asset_names: set[str] = set()
     for item in artifacts:
         if not isinstance(item, dict):
             raise ValueError("发布清单的 artifact 记录格式无效。")
         relative = item.get("path")
+        if not isinstance(relative, str) or not relative:
+            raise ValueError(f"发布清单包含无效路径: {relative!r}")
+        asset_path = PurePosixPath(relative)
         if (
-            not isinstance(relative, str)
-            or not relative
-            or relative in seen
-            or Path(relative).is_absolute()
-            or ".." in Path(relative).parts
+            relative in seen
+            or asset_path.is_absolute()
+            or ".." in asset_path.parts
+            or not asset_path.name
+            or asset_path.as_posix() != relative
+            or PureWindowsPath(relative).drive
+            or "\\" in relative
+            or "\x00" in relative
         ):
             raise ValueError(f"发布清单包含无效或重复路径: {relative!r}")
-        candidate = (resolved_root / relative).resolve()
-        if not candidate.is_relative_to(resolved_root) or not candidate.is_file():
-            raise FileNotFoundError(f"发布清单 artifact 不存在或越界: {relative}")
+        if layout == "download":
+            # 下载目录没有构建子目录，同名资产无法按清单唯一识别。
+            name = asset_path.name.casefold()
+            if name in asset_names:
+                raise ValueError(f"下载目录包含重复的资产文件名: {asset_path.name}")
+            asset_names.add(name)
+            local = resolved_root / asset_path.name
+        else:
+            local = resolved_root / asset_path
+        candidate = local.resolve()
+        if candidate != local or not candidate.is_file():
+            raise FileNotFoundError(f"发布清单 artifact 不存在或路径包含链接: {relative}")
         size = item.get("size")
         digest = item.get("sha256")
         if (
-            not isinstance(size, int)
+            type(size) is not int
             or size < 0
             or not isinstance(digest, str)
             or not _SHA256.fullmatch(digest)
@@ -165,7 +182,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--root",
         type=Path,
-        help="清单 artifact 路径的构建根目录；默认使用清单所在目录。",
+        help="构建或下载根目录；默认使用清单所在目录。",
+    )
+    parser.add_argument(
+        "--layout", choices=("build", "download"), default="build", help="资产的目录布局。"
     )
     parser.add_argument("--expected-commit", help="要求清单绑定到指定 Git 提交。")
     parser.add_argument("--expected-version", help="要求清单版本等于指定值。")
@@ -173,6 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     document = load_manifest(
         args.manifest,
         root=args.root,
+        layout=args.layout,
         expected_commit=args.expected_commit,
         expected_version=args.expected_version,
     )

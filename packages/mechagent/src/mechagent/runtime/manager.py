@@ -10,11 +10,10 @@ import time
 from threading import Event, Thread
 from typing import Any
 
-from mechagent.config import StudioSettings
-from mechagent.evidence import write_manifest
+from mechagent.config import StudioSettings, StudioStorageSettings
 from mechagent.redaction import redact_sensitive_text
 from mechagent.runtime.process import identified_process, stop_process
-from mechagent.runtime.store import JobStore
+from mechagent.runtime.store import WORKER_STORE_SETTINGS_ENV, JobStore
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +22,16 @@ class JobManager:
     def __init__(self, store: JobStore, settings: StudioSettings) -> None:
         self.store = store
         self.settings = settings
+        # 按服务工作目录解析存储路径；worker 在作业工作目录运行。
+        storage = StudioStorageSettings.model_validate(
+            settings.model_dump(include=set(StudioStorageSettings.model_fields))
+        )
+        self._worker_storage = storage.model_copy(
+            update={
+                "database": store.database,
+                "artifact_root": storage.artifact_root.resolve() if storage.artifact_root else None,
+            }
+        ).model_dump_json()
         self.error: str | None = None
         self._stop = Event()
         self._thread: Thread | None = None
@@ -71,12 +80,14 @@ class JobManager:
                             "mechagent.runtime.worker",
                             "--database",
                             str(self.store.database),
+                            "--configured-store",
                             "--job-id",
                             job["job_id"],
                             "--token",
                             job["token"],
                         ],
                         cwd=job["cwd"],
+                        env={**os.environ, WORKER_STORE_SETTINGS_ENV: self._worker_storage},
                         stdin=subprocess.DEVNULL,
                         stdout=log,
                         stderr=log,
@@ -134,22 +145,12 @@ class JobManager:
         *,
         worker_exit_code: int | None = None,
     ) -> None:
-        # 先保存部分产物证据，再提交终态；保存失败会中止调度并公开错误。
+        # 进程退出或停止后，由调度器保存部分产物并提交终态。
         latest = self.store.get(job["job_id"])
         if latest["status"] not in ("starting", "running", "cancelling"):
             return
         if latest["status"] == "cancelling":
             status = "cancelled"
-        write_manifest(
-            self.store.directory(job["job_id"]),
-            status=status,
-            details={
-                "job_id": job["job_id"],
-                "error_code": code,
-                "error": message,
-                **({"worker_exit_code": worker_exit_code} if worker_exit_code is not None else {}),
-            },
-        )
         self.store.finish(
             job["job_id"],
             job["token"],
@@ -158,4 +159,5 @@ class JobManager:
             error_code=code,
             worker_exit_code=worker_exit_code,
             require_unregistered=job["pid"] is None,
+            record_evidence=True,
         )

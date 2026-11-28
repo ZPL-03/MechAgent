@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Optional, Union, cast
 
@@ -11,8 +12,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mechagent.config import MechAgentConfig, config_to_public_dict
-from mechagent.core.models import MIN_EXECUTION_CONFIDENCE
-from mechagent.evidence import public_value, write_manifest
+from mechagent.evidence import atomic_json, public_value, write_manifest
 from mechagent.orchestrator import (
     ErrorRecord,
     SequentialWorkflow,
@@ -21,9 +21,20 @@ from mechagent.orchestrator import (
     WorkflowResult,
 )
 from mechagent.orchestrator.agents import PlannerAgent
+from mechagent.orchestrator.agents.designer import validate_task_design
+from mechagent.orchestrator.cad_case import (
+    CADCaseInput,
+    CADPreview,
+    cad_format,
+    check_cad_source_bytes,
+    inspect_cad_source,
+    prepare_cad_case,
+    read_cad_source,
+)
 from mechagent.orchestrator.graph import build_graph
 from mechagent.orchestrator.ids import new_run_id
 from mechagent.orchestrator.llm_advisor import AgentLLMTrace
+from mechagent.orchestrator.structured_case import StructuredCaseInput, prepare_structured_case
 
 _ENV_PATTERN = re.compile(r"\$\{([^}:]+)(?::-(.*?))?\}")
 
@@ -85,7 +96,7 @@ class MechAgentInspection(BaseModel):
 
     Args:
         success: Planner 是否完成任务识别。
-        ready: 识别到的任务是否具备执行所需输入。
+        ready: 所有已识别任务是否通过执行校验。
         request: 原始自然语言请求。
         tasks: 任务识别结果。
         errors: 预检错误记录。
@@ -192,8 +203,61 @@ class MechAgent:
             True
         """
 
+        return self._run(request, use_llm_agents)
+
+    def inspect_case(self, submission: StructuredCaseInput) -> dict[str, Any]:
+        """读取案例契约和接入适配器，返回执行预检与预计网格规模。"""
+
+        return prepare_structured_case(
+            submission,
+            node_frame_limit=self.config.output.static_node_frame_limit,
+            min_mesh_quality=self.config.mesher.min_quality,
+        ).inspection()
+
+    def run_case(self, submission: StructuredCaseInput) -> MechAgentResult:
+        """执行结构化线性静力案例，使用声明的分析步、载荷和求解器。"""
+
+        return self._run("", False, submission=submission)
+
+    def inspect_cad(self, source: Path) -> CADPreview:
+        """读取 CAD 的度量、拓扑和区域候选；不生成网格。"""
+
+        return inspect_cad_source(source, self.config.cad)
+
+    def run_cad_case(self, submission: CADCaseInput, source: Path) -> MechAgentResult:
+        """存档经确认的 CAD 源文件并执行静力案例。"""
+
+        return self._run("", False, submission=submission, cad_source=source)
+
+    def _run(
+        self,
+        request: str,
+        use_llm_agents: bool | None,
+        *,
+        publish_results: Callable[[WorkflowResult, dict[str, Any]], None] | None = None,
+        submission: StructuredCaseInput | CADCaseInput | None = None,
+        cad_source: Path | None = None,
+    ) -> MechAgentResult:
+        """由运行层消费内存结果，公开摘要按需保留密集数据。"""
+
         active_config = self.config.model_copy(deep=True)
-        if use_llm_agents is not None:
+        prepared = (
+            prepare_structured_case(
+                submission,
+                node_frame_limit=active_config.output.static_node_frame_limit,
+                min_mesh_quality=active_config.mesher.min_quality,
+            )
+            if isinstance(submission, StructuredCaseInput)
+            else None
+        )
+        if submission is not None:
+            request = (
+                submission.case_id
+                if isinstance(submission, CADCaseInput)
+                else (submission.case.case_id or submission.case.model.case_id)
+            )
+            active_config.orchestrator.use_llm_agents = False
+        elif use_llm_agents is not None:
             active_config.orchestrator.use_llm_agents = use_llm_agents
         work_dir = active_config.output.output_dir / new_run_id(request)
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -204,11 +268,28 @@ class MechAgent:
         }
         secrets = (active_config.llm.api_key,)
         try:
-            if active_config.orchestrator.mode.lower() == "dag":
+            if submission is not None:
+                atomic_json(work_dir / "submitted-case.json", submission.model_dump(mode="json"))
+            if isinstance(submission, CADCaseInput):
+                if cad_source is None or cad_format(cad_source) != submission.source.format:
+                    raise ValueError("CAD 文件格式必须与确认的预览一致。")
+                content = read_cad_source(cad_source)
+                check_cad_source_bytes(content, submission.source)
+                snapshot = work_dir / submission.source.artifact_path
+                snapshot.parent.mkdir()
+                snapshot.write_bytes(content)
+                prepared = prepare_cad_case(submission, snapshot, active_config)
+            if prepared is not None:
+                details["case_input"] = prepared.inspection()
+                result = SequentialWorkflow(active_config).run_case(prepared, work_dir=work_dir)
+            elif active_config.orchestrator.mode.lower() == "dag":
                 result = _run_langgraph_workflow(active_config, request, work_dir=work_dir)
             else:
                 workflow = SequentialWorkflow(active_config)
                 result = workflow.run(request, work_dir=work_dir)
+            summary = result.summary(include_solver_fields=publish_results is None)
+            if publish_results is not None:
+                publish_results(result, summary)
         except Exception as exc:
             write_manifest(
                 work_dir,
@@ -216,7 +297,6 @@ class MechAgent:
                 details=public_value({**details, "error": str(exc)}, secrets),
             )
             raise
-        summary = result.summary()
         manifest_path = write_manifest(
             work_dir,
             status="succeeded" if result.success else "failed",
@@ -280,44 +360,37 @@ class MechAgent:
                 errors=[error.model_dump(mode="json")],
             )
 
-        task_payloads = [_inspection_task_payload(task) for task in tasks]
-        ready = bool(task_payloads) and all(
-            bool(task.get("complete")) and bool(task.get("execution_ready"))
-            for task in task_payloads
-        )
+        task_payloads = []
+        errors = []
+        for task in tasks:
+            task_error: ErrorRecord | None = None
+            try:
+                validate_task_design(task)
+            except ValueError as exc:
+                task_error = ErrorRecord.from_exception("designer", exc)
+                errors.append(task_error.model_dump(mode="json"))
+            task_payloads.append(_inspection_task_payload(task, task_error))
         return MechAgentInspection(
             success=True,
-            ready=ready,
+            ready=bool(task_payloads) and not errors,
             request=request,
             tasks=task_payloads,
-            errors=[],
+            errors=errors,
         )
 
 
-def _inspection_task_payload(task: TaskItem) -> dict[str, Any]:
+def _inspection_task_payload(task: TaskItem, error: ErrorRecord | None) -> dict[str, Any]:
     data = task.model_dump(mode="json", exclude={"planner_llm_trace"})
-    intent = getattr(task, "intent", None)
-    trace = getattr(task, "planner_llm_trace", None)
-    missing_fields = list(getattr(intent, "missing_fields", []) or [])
-    data["intent"] = intent.model_dump(mode="json") if intent is not None else None
+    intent = task.intent
+    missing_fields = error.missing_fields if error is not None else []
     data["complete"] = not missing_fields
     data["missing_fields"] = missing_fields
-    data["geometry_type"] = getattr(intent, "geometry_type", None) if intent is not None else None
-    data["confidence"] = getattr(intent, "confidence", None) if intent is not None else None
-    data["source"] = getattr(intent, "source", "") if intent is not None else ""
-    confidence = getattr(intent, "confidence", None) if intent is not None else None
-    execution_blockers: list[str] = []
-    if missing_fields:
-        execution_blockers.append("缺少必要输入: " + "、".join(missing_fields))
-    if confidence is None:
-        execution_blockers.append("缺少执行置信度")
-    elif confidence < MIN_EXECUTION_CONFIDENCE:
-        execution_blockers.append(
-            f"执行置信度 {confidence:.3f} 低于 {MIN_EXECUTION_CONFIDENCE:.3f}"
-        )
-    data["execution_ready"] = not execution_blockers
-    data["execution_blockers"] = execution_blockers
-    data["planner_llm_trace"] = _public_trace(trace)
+    data["geometry_type"] = intent.geometry_type if intent is not None else None
+    data["confidence"] = intent.confidence if intent is not None else None
+    data["source"] = intent.source if intent is not None else ""
+    data["execution_ready"] = error is None
+    data["execution_blockers"] = [error.message] if error is not None else []
+    data["planner_llm_trace"] = _public_trace(task.planner_llm_trace)
     return data
 
 

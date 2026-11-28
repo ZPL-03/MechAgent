@@ -7,16 +7,21 @@ import os
 import time
 from pathlib import Path
 from threading import Event, Thread
+from typing import Any
 
 import psutil
 
 from mechagent.app import MechAgent
-from mechagent.evidence import atomic_json, public_value, sha256, write_manifest
+from mechagent.config import StudioStorageSettings
+from mechagent.evidence import public_value, sha256
+from mechagent.orchestrator.cad_case import STORED_CASE, CADCaseInput
+from mechagent.orchestrator.models import WorkflowResult
 from mechagent.orchestrator.progress import progress_sink
 from mechagent.redaction import redact_sensitive_text
 from mechagent.runtime.process import process_boundary
-from mechagent.runtime.store import JobStore
-from mechagent.ui.visualization import visualizations_from_summary
+from mechagent.runtime.store import WORKER_STORE_SETTINGS_ENV, JobStore
+from mechagent.ui.result_archive import archive_workflow_results
+from mechagent.ui.visualization import Visualization
 
 
 def _collect_process_resources() -> dict[str, float | int]:
@@ -75,16 +80,32 @@ def execute(store: JobStore, job_id: str, token: str) -> None:
         agent = MechAgent.from_config(job["config_path"])
         secrets = (agent.config.llm.api_key,)
         agent.config.output.output_dir = directory / "runs"
+        visualizations: list[Visualization] = []
+
+        def publish_results(workflow: WorkflowResult, summary: dict[str, Any]) -> None:
+            visualizations.extend(
+                archive_workflow_results(workflow, summary, directory, secrets=secrets)
+            )
+
+        stored_case = job["case_input_json"]
+        submission = STORED_CASE.validate_json(stored_case) if stored_case else None
+        source = None
+        if isinstance(submission, CADCaseInput):
+            source = store.materialize_artifact(job_id, submission.source.artifact_path)
         with progress_sink(lambda event: store.event(job_id, token, public_value(event, secrets))):
-            result = agent.run(job["request"], use_llm_agents=bool(job["use_llm_agents"]))
+            result = agent._run(
+                job["request"],
+                bool(job["use_llm_agents"]),
+                publish_results=publish_results,
+                submission=submission,
+                cad_source=source,
+            )
         response = public_value(
             {
                 "success": bool(result.summary.get("success", False)),
                 "report": result.report,
                 "summary": result.summary,
-                "visualizations": [
-                    item.to_dict() for item in visualizations_from_summary(result.summary)
-                ],
+                "visualizations": [item.to_dict() for item in visualizations],
                 "metadata": {
                     "duration_ms": int((time.perf_counter() - started) * 1000),
                     "manifest_path": str(result.manifest_path),
@@ -112,8 +133,6 @@ def execute(store: JobStore, job_id: str, token: str) -> None:
         }
     try:
         response = public_value(response, secrets, sanitize_paths=True)
-        atomic_json(directory / "result.json", response)
-        write_manifest(directory, status=status, details={"job_id": job_id, "error_code": code})
         store.finish(
             job_id,
             token,
@@ -122,6 +141,7 @@ def execute(store: JobStore, job_id: str, token: str) -> None:
             error_code=code,
             result=response,
             resources=_collect_process_resources(),
+            record_evidence=True,
         )
     finally:
         stop.set()
@@ -131,10 +151,21 @@ def execute(store: JobStore, job_id: str, token: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--database", type=Path, required=True)
+    parser.add_argument("--configured-store", action="store_true")
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--token", required=True)
     args = parser.parse_args()
-    store = JobStore(args.database)
+    if args.configured_store:
+        # 作业配置单独做摘要校验；归档使用 API 启动时持有的存储配置。
+        raw_settings = os.environ.pop(WORKER_STORE_SETTINGS_ENV, None)
+        if raw_settings is None:
+            raise RuntimeError("缺少 worker 对象存储配置。")
+        settings = StudioStorageSettings.model_validate_json(raw_settings)
+        if settings.database != args.database.resolve():
+            raise ValueError("worker 存储配置与作业数据库路径不一致。")
+        store = JobStore.from_settings(settings)
+    else:
+        store = JobStore(args.database)
     with process_boundary():
         if not store.register(args.job_id, args.token, os.getpid(), psutil.Process().create_time()):
             return

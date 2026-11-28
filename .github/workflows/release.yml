@@ -10,6 +10,15 @@ permissions:
   id-token: write
   attestations: write
 
+env:
+  PYTHONUTF8: "1"
+
+defaults:
+  run:
+    shell: >-
+      pwsh -NoProfile -NonInteractive -Command
+      "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
+
 jobs:
   build-sign-publish:
     runs-on: windows-latest
@@ -23,22 +32,22 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
-      - name: Validate release tag
-        shell: pwsh
-        run: python scripts/check_release_tag.py --tag "${{ github.ref_name }}"
-      - name: Install packages and build frontend
-        shell: pwsh
+      - name: Install local packages
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e packages/mechagent-core
           python -m pip install -e "packages/mechagent[dev,docs]"
+      - name: Validate release tag
+        run: python scripts/check_release_tag.py --tag "$env:GITHUB_REF_NAME"
+      - name: Build Studio frontend
+        run: |
           npm --prefix apps/mechagent-studio ci --no-audit --no-fund
           npm --prefix apps/mechagent-studio run build
           git diff --exit-code -- packages/mechagent/src/mechagent/ui/static
       - name: Run release quality gates
-        shell: pwsh
         run: |
           npm --prefix apps/mechagent-studio test
+          npm --prefix apps/mechagent-studio audit --omit=dev --audit-level=high
           python scripts/check_env.py --profile portable
           python -m ruff format --check packages tests scripts
           python -m ruff check packages tests scripts
@@ -50,77 +59,83 @@ jobs:
           python -m pip check
           python scripts/audit_python_dependencies.py --runtime-only --timeout 30 --output dist/mechagent-python-runtime-audit.json
           python scripts/studio_http_smoke.py --output-dir dist/studio-http-evidence
-          python -m mechagent.cli verify-evidence --require-provenance dist/studio-http-evidence/manifest.json
+          python -m mechagent.cli verify-evidence dist/studio-http-evidence/manifest.json --expected-commit "$env:GITHUB_SHA" --require-passed
           python -m mkdocs build --strict
+      - name: Validate Studio in Chromium
+        run: |
+          npx --prefix apps/mechagent-studio playwright install chromium
+          python scripts/run_studio_browser.py --output-dir dist/studio-browser-evidence
+          python -m mechagent.cli verify-evidence dist/studio-browser-evidence/manifest.json --expected-commit "$env:GITHUB_SHA" --require-passed
+          python scripts/studio_http_smoke.py --browser-auth --output-dir dist/studio-browser-auth-evidence
+          python -m mechagent.cli verify-evidence dist/studio-browser-auth-evidence/manifest.json --expected-commit "$env:GITHUB_SHA" --require-passed
       - name: Build release assets
-        shell: pwsh
         run: |
           python -m build packages/mechagent-core
           python -m build packages/mechagent
           python scripts/generate_sbom.py --output dist/mechagent-sbom.spdx.json
           python scripts/build_release_manifest.py --output dist/mechagent-release-manifest.json
           python scripts/check_wheel_install.py
+      - name: Stage downloadable release assets
+        run: |
+          $stage = New-Item -ItemType Directory -Path dist/release-assets
+          $paths = @(
+            'packages/mechagent-core/dist/*.whl',
+            'packages/mechagent-core/dist/*.tar.gz',
+            'packages/mechagent/dist/*.whl',
+            'packages/mechagent/dist/*.tar.gz',
+            'dist/mechagent-sbom.spdx.json',
+            'dist/mechagent-python-runtime-audit.json',
+            'dist/mechagent-release-manifest.json'
+          )
+          foreach ($file in Get-Item -Path $paths -ErrorAction Stop) {
+            $target = Join-Path $stage.FullName $file.Name
+            if (Test-Path -LiteralPath $target) {
+              throw "发布资产文件名重复: $($file.Name)"
+            }
+            Copy-Item -LiteralPath $file.FullName -Destination $target
+          }
       - uses: sigstore/cosign-installer@f713795cb21599bc4e5c4b58cbad1da852d7eeb9 # v3
       - name: Attest build provenance
         uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
         with:
-          subject-path: |
-            packages/mechagent-core/dist/*
-            packages/mechagent/dist/*
-            dist/mechagent-sbom.spdx.json
-            dist/mechagent-release-manifest.json
+          subject-path: dist/release-assets/*
       - name: Verify build provenance
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $repo = "${{ github.repository }}"
-          $workflow = "github.com/${{ github.repository }}/.github/workflows/release.yml"
-          $sourceRef = "refs/tags/${{ github.ref_name }}"
-          $subjects = @(
-            (Get-ChildItem packages/mechagent-core/dist -File),
-            (Get-ChildItem packages/mechagent/dist -File),
-            (Get-Item dist/mechagent-sbom.spdx.json),
-            (Get-Item dist/mechagent-release-manifest.json)
-          )
+          $repo = $env:GITHUB_REPOSITORY
+          $workflow = "github.com/$repo/.github/workflows/release.yml"
+          $subjects = Get-ChildItem -LiteralPath dist/release-assets -File
           foreach ($subject in $subjects) {
             gh attestation verify $subject.FullName `
               --repo $repo `
               --signer-workflow $workflow `
-              --source-ref $sourceRef `
+              --source-ref "$env:GITHUB_REF" `
+              --source-digest "$env:GITHUB_SHA" `
               --cert-oidc-issuer "https://token.actions.githubusercontent.com"
-            if ($LASTEXITCODE -ne 0) {
-              throw "构建 provenance 验证失败: $($subject.FullName)"
-            }
           }
       - name: Sign release manifest with GitHub OIDC
-        shell: pwsh
         env:
           COSIGN_EXPERIMENTAL: "1"
         run: |
           python scripts/sign_release.py `
             --manifest dist/mechagent-release-manifest.json `
             --root . `
-            --bundle dist/mechagent-release-manifest.sigstore.json `
-            --expected-commit "${{ github.sha }}" `
-            --certificate-identity "https://github.com/${{ github.repository }}/.github/workflows/release.yml@refs/tags/${{ github.ref_name }}" `
+            --bundle dist/release-assets/mechagent-release-manifest.sigstore.json `
+            --expected-commit "$env:GITHUB_SHA" `
+            --certificate-identity "https://github.com/$($env:GITHUB_REPOSITORY)/.github/workflows/release.yml@$($env:GITHUB_REF)" `
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
-      - name: Verify signed release manifest
-        shell: pwsh
+      - name: Verify downloadable assets and signature
         run: |
           python scripts/verify_release.py `
-            --manifest dist/mechagent-release-manifest.json `
-            --root . `
-            --bundle dist/mechagent-release-manifest.sigstore.json `
-            --expected-commit "${{ github.sha }}" `
-            --certificate-identity "https://github.com/${{ github.repository }}/.github/workflows/release.yml@refs/tags/${{ github.ref_name }}" `
+            --manifest dist/release-assets/mechagent-release-manifest.json `
+            --layout download `
+            --bundle dist/release-assets/mechagent-release-manifest.sigstore.json `
+            --expected-commit "$env:GITHUB_SHA" `
+            --certificate-identity "https://github.com/$($env:GITHUB_REPOSITORY)/.github/workflows/release.yml@$($env:GITHUB_REF)" `
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
       - name: Upload signed release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          files: |
-            packages/mechagent-core/dist/*
-            packages/mechagent/dist/*
-            dist/mechagent-sbom.spdx.json
-            dist/mechagent-release-manifest.json
-            dist/mechagent-release-manifest.sigstore.json
+          files: dist/release-assets/*
+          fail_on_unmatched_files: true

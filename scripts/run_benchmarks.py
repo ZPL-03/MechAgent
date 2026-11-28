@@ -17,7 +17,7 @@ for src in (str(CORE_SRC), str(APP_SRC)):
 
 from mechagent import MechAgent  # noqa: E402
 from mechagent.core.validation import run_core_benchmarks  # noqa: E402
-from mechagent.evidence import write_manifest  # noqa: E402
+from mechagent.evidence import prepare_run_directory, write_manifest  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -60,10 +60,13 @@ def main(argv: list[str] | None = None) -> int:
     agent = MechAgent.from_config(args.config)
     calculix = agent.config.solver.calculix
     evidence_dir = args.output_dir
-    if evidence_dir is not None:
-        if evidence_dir.exists() and any(evidence_dir.iterdir()):
-            parser.error(f"证据目录必须为空: {evidence_dir}")
-        evidence_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        if evidence_dir is not None:
+            prepare_run_directory(evidence_dir)
+        if args.work_dir is not None:
+            prepare_run_directory(args.work_dir)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     try:
         results = run_core_benchmarks(
             solver_path=calculix.path,

@@ -1,9 +1,10 @@
-"""执行 Studio SQLite 冷备份、校验和恢复演练，并输出 RTO/RPO 证据。"""
+"""从 Studio 作业库或传入的冷备份执行恢复演练，记录校验范围和用时。"""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sqlite3
 import time
 from contextlib import closing
@@ -11,45 +12,68 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from mechagent.evidence import atomic_json
+from mechagent.evidence import atomic_json, public_value, sha256
 from mechagent.runtime.artifacts import ArtifactStore, S3ArtifactStore, create_artifact_store
-from mechagent.runtime.backup import backup_studio, restore_studio, verify_backup
-from mechagent.runtime.store import JobStore
+from mechagent.runtime.backup import (
+    MANIFEST_NAME,
+    _checked_path,
+    artifact_references,
+    backup_studio,
+    restore_studio,
+    verify_backup,
+)
+from mechagent.runtime.store import TERMINAL, JobStore
 
 SCHEMA_VERSION = 1
-ACTIVE_STATUSES = {"queued", "starting", "running", "cancelling"}
 
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _database_snapshot(database: Path) -> dict[str, Any]:
-    """读取不含请求正文的数据库快照。"""
+def _database_snapshot(database: Path, *, immutable: bool = False) -> dict[str, Any]:
+    """读取作业与产物引用；只对已经校验的离线副本禁用 WAL 访问。"""
 
     if database.is_symlink() or not database.is_file():
         raise FileNotFoundError(database)
-    with closing(sqlite3.connect(database)) as connection:
+    uri = database.as_uri() + ("?mode=ro&immutable=1" if immutable else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
         integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
         if integrity != "ok":
             raise RuntimeError(f"数据库完整性检查失败: {integrity}")
-        rows = connection.execute(
-            "SELECT job_id,status,result_hash FROM jobs ORDER BY job_id"
-        ).fetchall()
-    job_ids = {str(row[0]) for row in rows}
-    result_hashes = {
-        str(row[2]).strip().lower() for row in rows if row[2] is not None and str(row[2]).strip()
-    }
+        rows = connection.execute("SELECT job_id,status,result_hash FROM jobs").fetchall()
+        references = artifact_references(connection)
+        object_links = {
+            ("result", str(job_id), ""): str(digest)
+            for job_id, _, digest in rows
+            if digest is not None
+        }
+        tables = {
+            str(row[0])
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        if "job_artifacts" in tables:
+            object_links.update(
+                (("artifact", str(job_id), str(path)), str(digest))
+                for job_id, path, digest in connection.execute(
+                    "SELECT job_id,path,digest FROM job_artifacts"
+                )
+            )
+    statuses = {str(job_id): str(status) for job_id, status, _ in rows}
     status_counts: dict[str, int] = {}
-    for _, status, _ in rows:
-        status_counts[str(status)] = status_counts.get(str(status), 0) + 1
+    for status in statuses.values():
+        status_counts[status] = status_counts.get(status, 0) + 1
     return {
         "integrity": integrity,
-        "job_count": len(job_ids),
-        "job_ids": job_ids,
-        "result_hashes": result_hashes,
+        "job_count": len(statuses),
+        "job_ids": set(statuses),
+        "job_statuses": statuses,
+        "artifact_hashes": references,
+        "artifact_links": object_links,
         "status_counts": status_counts,
-        "active_job_count": sum(status_counts.get(status, 0) for status in ACTIVE_STATUSES),
+        "active_job_count": sum(
+            count for status, count in status_counts.items() if status not in TERMINAL
+        ),
     }
 
 
@@ -70,34 +94,47 @@ def _ensure_absent(path: Path, label: str) -> None:
 
 
 def run_recovery_drill(
-    database: Path,
+    database: Path | None,
     workspace: Path,
     *,
     rto_target_seconds: float,
     rpo_max_lost_jobs: int,
+    backup: Path | None = None,
+    expected_manifest_sha256: str | None = None,
     output: Path | None = None,
     source_artifact_store: ArtifactStore | S3ArtifactStore | None = None,
     target_artifact_store: ArtifactStore | S3ArtifactStore | None = None,
 ) -> dict[str, Any]:
-    """执行一次完整恢复演练并返回证据文档。
+    """从作业库或备份演练恢复，验证数据库、对象引用及结果载荷。
 
-    演练只读取源数据库并将备份、恢复目录写入独立 workspace；任何已有目标目录都会
-    直接失败，避免覆盖历史证据。RPO 以演练开始时可见的作业 ID 为基准，RTO 从演练
-    开始到恢复数据库完整性检查结束计算。提供对象存储时，演练会验证源端引用、
-    备份中的对象、目标端对象和恢复后的结果载荷；源端与目标端可以使用不同的
-    文件系统或 S3 存储。
+    传入备份时必须提供独立取得的清单摘要。此时数据保全以备份快照为基准，
+    计时覆盖目标端校验和恢复，不含源端停机、备份及传输。
     """
 
-    if rto_target_seconds < 0:
-        raise ValueError("rto_target_seconds 必须是非负数。")
+    if not math.isfinite(rto_target_seconds) or rto_target_seconds < 0:
+        raise ValueError("rto_target_seconds 必须是非负有限数。")
     if rpo_max_lost_jobs < 0:
         raise ValueError("rpo_max_lost_jobs 必须是非负整数。")
-    database = database.resolve()
-    workspace = workspace.resolve()
-    report_path = (output or workspace / "recovery-drill.json").resolve()
-    backup_dir = workspace / "backup"
+    if (database is None) == (backup is None):
+        raise ValueError("演练须指定源数据库或传入备份之一。")
+    workspace = _checked_path(workspace)
+    report_path = _checked_path(output or workspace / "recovery-drill.json")
     restore_dir = workspace / "restore"
-    _ensure_absent(backup_dir, "备份目录")
+    if backup is not None:
+        if not expected_manifest_sha256 or source_artifact_store is not None:
+            raise ValueError("传入备份需要独立清单摘要，且不读取源对象存储。")
+        backup_dir = _checked_path(backup)
+        if backup_dir.is_relative_to(workspace) or workspace.is_relative_to(backup_dir):
+            raise ValueError("传入备份与演练工作目录不得重叠。")
+        source_database = backup_dir / "jobs.sqlite3"
+    else:
+        if expected_manifest_sha256 is not None or database is None:
+            raise ValueError("独立清单摘要只用于传入备份。")
+        source_database = _checked_path(database)
+        backup_dir = workspace / "backup"
+        _ensure_absent(backup_dir, "备份目录")
+    if report_path.is_relative_to(backup_dir) or report_path.is_relative_to(restore_dir):
+        raise ValueError("演练报告不得写入备份或恢复目录。")
     _ensure_absent(restore_dir, "恢复目录")
     _ensure_absent(report_path, "演练报告")
 
@@ -108,7 +145,8 @@ def run_recovery_drill(
         "status": "failed",
         "started_at": started_at,
         "finished_at": None,
-        "database": str(database),
+        "database": str(source_database),
+        "measurement_scope": "restore_from_backup" if backup is not None else "backup_and_restore",
         "workspace": str(workspace),
         "targets": {
             "rto_seconds": rto_target_seconds,
@@ -117,44 +155,53 @@ def run_recovery_drill(
         "checks": {},
     }
     try:
-        source = _database_snapshot(database)
-        if source["active_job_count"]:
-            raise RuntimeError("源数据库包含未终态作业，必须停止调度器后再执行恢复演练。")
+        report["backup"] = {"path": str(backup_dir)}
+        if backup is not None:
+            report["backup"]["expected_manifest_sha256"] = expected_manifest_sha256
+            manifest_sha256 = _verify_backup_for_drill(
+                backup_dir, expected_manifest_sha256, report["backup"]
+            )
+        source = _database_snapshot(source_database, immutable=backup is not None)
         report["source"] = {
             "integrity": source["integrity"],
             "job_count": source["job_count"],
             "status_counts": source["status_counts"],
         }
-
-        source_store = source_artifact_store or ArtifactStore(database.parent / "objects")
-        source_verification = _verify_artifacts(source_store, source["result_hashes"])
+        if source["active_job_count"]:
+            raise RuntimeError("源数据库包含未终态作业，必须停止调度器后再执行恢复演练。")
+        if backup is not None:
+            # 传入备份的校验已核对每条持久引用及其对象；无需访问源端存储。
+            source_backend = "backup_snapshot"
+            source_verification: dict[str, list[str]] = {"missing": [], "invalid": []}
+        else:
+            source_backend = _artifact_backend(source_artifact_store)
+            source_store = source_artifact_store or ArtifactStore(
+                source_database.parent / "objects"
+            )
+            source_verification = _verify_artifacts(source_store, source["artifact_hashes"])
         report["artifacts"] = {
-            "source_backend": _artifact_backend(source_artifact_store),
+            "source_backend": source_backend,
             "target_backend": _artifact_backend(target_artifact_store),
-            "referenced_objects": len(source["result_hashes"]),
+            "referenced_objects": len(source["artifact_hashes"]),
+            "reference_count": len(source["artifact_links"]),
             "source_verified": source_verification,
         }
         if source_verification["missing"] or source_verification["invalid"]:
             raise RuntimeError("源对象存储包含缺失或摘要不一致的结果对象。")
-
-        backup_started = time.perf_counter()
-        backup_studio(database, backup_dir, artifact_store=source_artifact_store)
-        backup_seconds = time.perf_counter() - backup_started
-        report["backup"] = {
-            "path": str(backup_dir),
-            "seconds": backup_seconds,
-            "bytes": _tree_size(backup_dir),
-        }
-        verification_errors = verify_backup(backup_dir)
-        report["backup"]["verification_errors"] = verification_errors
-        if verification_errors:
-            raise RuntimeError("备份清单校验失败：" + "；".join(verification_errors))
+        if backup is None:
+            backup_started = time.perf_counter()
+            backup_studio(source_database, backup_dir, artifact_store=source_artifact_store)
+            report["backup"]["seconds"] = time.perf_counter() - backup_started
+            manifest_sha256 = _verify_backup_for_drill(
+                backup_dir, sha256(backup_dir / MANIFEST_NAME), report["backup"]
+            )
 
         restore_started = time.perf_counter()
         restored_database = restore_studio(
             backup_dir,
             restore_dir,
             artifact_store=target_artifact_store,
+            expected_manifest_sha256=manifest_sha256,
         )
         restore_seconds = time.perf_counter() - restore_started
         restored = _database_snapshot(restored_database)
@@ -168,7 +215,7 @@ def run_recovery_drill(
         }
 
         target_store = target_artifact_store or ArtifactStore(restore_dir / "objects")
-        target_verification = _verify_artifacts(target_store, source["result_hashes"])
+        target_verification = _verify_artifacts(target_store, source["artifact_hashes"])
         restored_store = JobStore(restored_database, artifact_store=target_store)
         payload_errors: list[str] = []
         for job_id in sorted(restored["job_ids"]):
@@ -187,6 +234,19 @@ def run_recovery_drill(
         )
 
         lost_job_ids = sorted(source["job_ids"] - restored["job_ids"])
+        unexpected_job_ids = sorted(restored["job_ids"] - source["job_ids"])
+        status_mismatches = sorted(
+            job_id
+            for job_id in source["job_ids"] & restored["job_ids"]
+            if source["job_statuses"][job_id] != restored["job_statuses"][job_id]
+        )
+        report["restore"].update(
+            unexpected_job_ids=unexpected_job_ids,
+            status_mismatch_job_ids=status_mismatches,
+        )
+        restored_links = restored["artifact_links"]
+        source_links = source["artifact_links"]
+        report["artifacts"]["restored_reference_count"] = len(restored_links)
         rpo_lost_jobs = len(lost_job_ids)
         total_rto_seconds = time.perf_counter() - started
         report["rpo"] = {
@@ -196,23 +256,37 @@ def run_recovery_drill(
         report["rto"] = {"seconds": total_rto_seconds}
         report["checks"] = {
             "source_integrity": source["integrity"] == "ok",
-            "backup_manifest": not verification_errors,
+            "backup_manifest": not report["backup"]["verification_errors"],
             "restored_integrity": restored["integrity"] == "ok",
-            "job_ids_preserved": rpo_lost_jobs <= rpo_max_lost_jobs,
+            "job_ids_preserved": rpo_lost_jobs <= rpo_max_lost_jobs and not unexpected_job_ids,
+            "job_states_preserved": not status_mismatches,
+            "artifact_references_preserved": source_links == restored_links,
             "rto_within_target": total_rto_seconds <= rto_target_seconds,
         }
-        if source["result_hashes"]:
+        if source["artifact_hashes"]:
             report["checks"]["artifact_objects_preserved"] = not (
                 target_verification["missing"] or target_verification["invalid"] or payload_errors
             )
         report["status"] = "passed" if all(report["checks"].values()) else "failed"
     except Exception as exc:
-        report["error"] = str(exc)
+        message = str(exc).strip()
+        report["error"] = public_value(message or type(exc).__name__, sanitize_paths=True)
         report["rto"] = {"seconds": time.perf_counter() - started}
     report["finished_at"] = _utc_now()
     atomic_json(report_path, report)
     report["report"] = str(report_path)
     return report
+
+
+def _verify_backup_for_drill(backup: Path, expected: str | None, record: dict[str, Any]) -> str:
+    if expected is None:
+        raise ValueError("缺少备份清单摘要。")
+    errors = verify_backup(backup, expected_manifest_sha256=expected)
+    record["verification_errors"] = errors
+    if errors:
+        raise RuntimeError("备份清单校验失败：" + "；".join(errors))
+    record.update(bytes=_tree_size(backup), manifest_sha256=expected.lower())
+    return expected
 
 
 def _artifact_backend(
@@ -232,27 +306,10 @@ def _verify_artifacts(
     missing: list[str] = []
     invalid: list[str] = []
     for digest in sorted(references):
-        try:
-            if isinstance(store, ArtifactStore):
-                path = store.path_for(digest)
-                if not path.is_file():
-                    missing.append(digest)
-                elif not store.verify(digest):
-                    invalid.append(digest)
-                continue
-            try:
-                store.client.head_object(Bucket=store.bucket, Key=store._key(digest))
-            except Exception as exc:
-                response = getattr(exc, "response", {}) or {}
-                code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
-                if str(code) in {"404", "NoSuchKey", "NoSuchBucket"}:
-                    missing.append(digest)
-                else:
-                    invalid.append(digest)
-            else:
-                if not store.verify(digest):
-                    invalid.append(digest)
-        except (OSError, RuntimeError, ValueError):
+        integrity = store.check_integrity(digest)
+        if integrity == "missing":
+            missing.append(digest)
+        elif integrity == "invalid":
             invalid.append(digest)
     return {"missing": missing, "invalid": invalid}
 
@@ -260,7 +317,7 @@ def _verify_artifacts(
 def _artifact_store_from_args(
     args: argparse.Namespace, role: str
 ) -> ArtifactStore | S3ArtifactStore | None:
-    backend = str(getattr(args, f"{role}_artifact_backend", ""))
+    backend = getattr(args, f"{role}_artifact_backend", None)
     if not backend:
         return None
     return create_artifact_store(
@@ -275,12 +332,15 @@ def _artifact_store_from_args(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database", type=Path, required=True)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--database", type=Path, help="停止调度器后的源作业库。")
+    inputs.add_argument("--backup", type=Path, help="独立传入的冷备份目录。")
+    parser.add_argument("--expected-manifest-sha256", help="源端独立记录的备份清单 SHA-256。")
     parser.add_argument(
         "--workspace",
         type=Path,
         required=True,
-        help="为空的新目录；脚本在其中创建 backup、restore 和 recovery-drill.json。",
+        help="独立演练目录；作业库模式在其中创建备份，两种模式均写入恢复和报告。",
     )
     parser.add_argument("--rto-target-seconds", type=float, required=True)
     parser.add_argument("--rpo-max-lost-jobs", type=int, required=True)
@@ -297,12 +357,25 @@ def main(argv: list[str] | None = None) -> int:
         parser.add_argument(f"--{role}-endpoint-url", default="")
         parser.add_argument(f"--{role}-region", default="")
     args = parser.parse_args(argv)
+    if (args.backup is None) != (args.expected_manifest_sha256 is None):
+        parser.error("--backup 和 --expected-manifest-sha256 必须一起指定。")
+    if args.backup is not None and (
+        args.source_artifact_backend
+        or args.source_artifact_root is not None
+        or args.source_bucket
+        or args.source_endpoint_url
+        or args.source_region
+        or args.source_prefix != "mechagent"
+    ):
+        parser.error("--backup 模式不使用源对象存储选项。")
     try:
         report = run_recovery_drill(
             args.database,
             args.workspace,
             rto_target_seconds=args.rto_target_seconds,
             rpo_max_lost_jobs=args.rpo_max_lost_jobs,
+            backup=args.backup,
+            expected_manifest_sha256=args.expected_manifest_sha256,
             output=args.output,
             source_artifact_store=_artifact_store_from_args(args, "source"),
             target_artifact_store=_artifact_store_from_args(args, "target"),

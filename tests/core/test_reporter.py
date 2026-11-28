@@ -38,7 +38,8 @@ def test_reporter_marks_missing_reference_values_as_not_available() -> None:
     report = ReporterAgent().render([record])
 
     assert (
-        "| TASK_1 | STATIC-CUSTOM | max_displacement (mm) | 2.5 | N/A | N/A | N/A | 未验证 |"
+        "| TASK_1 | STATIC-CUSTOM | — | max_displacement (mm) | "
+        "2.5 | N/A | N/A | N/A | 完成 | 未验证 |"
     ) in report
 
 
@@ -106,12 +107,11 @@ def test_reporter_local_engineering_interpretation_is_structured() -> None:
     report = ReporterAgent().render([record])
 
     assert "### TASK_1 STATIC-PERFORATED-PLATE" in report
-    assert "验收解释：当前算例未提供解析参考值或验收阈值" in report
+    assert "参考解：缺少适用的参考解或阈值。" in report
     assert "模型解释：几何类型为 `plate`" in report
     assert "边界与载荷：载荷为 pressure 0.003 作用于 top_surface" in report
     assert "网格与求解：网格生成状态为 成功" in report
     assert "后处理摘要：主要标量包括 max_mises_mpa=3.415" in report
-    assert "复核建议：围绕主结果" in report
 
 
 def test_reporter_includes_reaction_balance_status() -> None:
@@ -154,7 +154,10 @@ def test_reporter_uses_quantity_field_when_predicted_is_not_explicit() -> None:
 
     report = ReporterAgent().render([record])
 
-    assert "| TASK_1 | UNIT-CUSTOM | custom_metric (mm) | 42 | N/A | N/A | N/A | 未验证 |" in report
+    assert (
+        "| TASK_1 | UNIT-CUSTOM | — | custom_metric (mm) | 42 | N/A | N/A | N/A | 完成 | 未验证 |"
+        in report
+    )
 
 
 def test_reporter_marks_failed_task_summary_as_failed_without_empty_unit() -> None:
@@ -170,7 +173,10 @@ def test_reporter_marks_failed_task_summary_as_failed_without_empty_unit() -> No
 
     report = ReporterAgent().render([record])
 
-    assert "| TASK_1 | STATIC-STRUCTURAL | result | N/A | N/A | N/A | N/A | 失败 |" in report
+    assert (
+        "| TASK_1 | STATIC-STRUCTURAL | — | result | N/A | N/A | N/A | N/A | 失败 | 失败 |"
+        in report
+    )
     assert "result ()" not in report
 
 
@@ -249,7 +255,15 @@ def test_reporter_redacts_sensitive_tokens_from_trace_and_error_messages(
     assert "token=***" in report
 
 
-def test_reporter_render_with_trace_returns_reporter_audit_record() -> None:
+def test_reporter_render_with_trace_returns_reporter_audit_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected_context(_records: list[TaskRunRecord]) -> None:
+        pytest.fail("关闭远端调用时不应构造审阅上下文")
+
+    monkeypatch.setattr(
+        "mechagent.orchestrator.agents.reporter._report_context", unexpected_context
+    )
     report, trace = ReporterAgent().render_with_trace([])
 
     assert report.startswith("# MechAgent 仿真报告")
@@ -264,6 +278,9 @@ def test_reporter_adds_llm_engineering_interpretation(
     def fake_completion(prompt: str, _config: object) -> str:
         assert "solver_result" in prompt
         assert "post_summary" in prompt
+        assert "max_displacement_mm" in prompt
+        assert '"field_history"' not in prompt
+        assert "native_field_marker" not in prompt
         assert "planner_llm_trace" not in prompt
         assert "solver_llm_trace" not in prompt
         assert "嵌套求解 trace 超时" not in prompt
@@ -303,6 +320,7 @@ def test_reporter_adds_llm_engineering_interpretation(
             predicted=0.031,
             solver="calculix",
             verification_status="unverified",
+            values={"field_history": [{"native_field_marker": 1}], "max_displacement_mm": 0.031},
             solver_llm_trace=AgentLLMTrace(
                 agent="SolverAgent",
                 used=True,

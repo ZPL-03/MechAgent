@@ -12,7 +12,7 @@ solver:
     num_cpus: 1
     timeout: 3600
   abaqus:
-    path: ${ABAQUS_LAUNCHER:-D:/Abaqus2023/Commands/abaqus.bat}
+    path: ${ABAQUS_LAUNCHER:-abaqus}
     num_cpus: 1
     timeout: 3600
     max_concurrent: 1
@@ -41,6 +41,7 @@ orchestrator:
 output:
   default_format: markdown
   output_dir: mechagent_output
+  static_node_frame_limit: 100000
 
 studio:
   database: mechagent_output/.studio/jobs.sqlite3

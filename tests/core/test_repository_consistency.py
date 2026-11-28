@@ -19,6 +19,7 @@ from mechagent.core.factory import (
     registered_solvers,
 )
 from mechagent.examples import all_examples
+from mechagent.ui.server import create_studio_app
 
 ROOT = Path(__file__).resolve().parents[2]
 PUBLIC_DOCS = [
@@ -150,8 +151,13 @@ def test_ci_contains_portable_gates_and_excludes_private_dependencies() -> None:
         "python -m build packages/mechagent",
         "python scripts/check_wheel_install.py",
         "python scripts/studio_http_smoke.py --output-dir dist/studio-http-evidence",
-        "python -m mechagent.cli verify-evidence --require-provenance "
-        "dist/studio-http-evidence/manifest.json",
+        "python -m mechagent.cli verify-evidence dist/studio-http-evidence/manifest.json "
+        '--expected-commit "$env:GITHUB_SHA" --require-passed',
+        "python scripts/run_studio_browser.py --output-dir dist/studio-browser-evidence",
+        "python -m mechagent.cli verify-evidence dist/studio-browser-evidence/manifest.json "
+        '--expected-commit "$env:GITHUB_SHA" --require-passed',
+        "python -m mechagent.cli verify-evidence dist/studio-browser-auth-evidence/manifest.json "
+        '--expected-commit "$env:GITHUB_SHA" --require-passed',
         "python -m mkdocs build --strict",
         "python scripts/clean_artifacts.py",
     ]
@@ -165,12 +171,18 @@ def test_ci_contains_portable_gates_and_excludes_private_dependencies() -> None:
     assert "gh attestation verify" in release_workflow
     assert "--signer-workflow" in release_workflow
     assert "--source-ref" in release_workflow
+    assert '--source-digest "$env:GITHUB_SHA"' in release_workflow
     for release_command in (
         "npm --prefix apps/mechagent-studio test",
         'python -m pytest -m "not real_solver"',
         "python scripts/studio_http_smoke.py --output-dir dist/studio-http-evidence",
-        "python -m mechagent.cli verify-evidence --require-provenance "
-        "dist/studio-http-evidence/manifest.json",
+        "python -m mechagent.cli verify-evidence dist/studio-http-evidence/manifest.json "
+        '--expected-commit "$env:GITHUB_SHA" --require-passed',
+        "python scripts/run_studio_browser.py --output-dir dist/studio-browser-evidence",
+        "python -m mechagent.cli verify-evidence dist/studio-browser-evidence/manifest.json "
+        '--expected-commit "$env:GITHUB_SHA" --require-passed',
+        "python -m mechagent.cli verify-evidence dist/studio-browser-auth-evidence/manifest.json "
+        '--expected-commit "$env:GITHUB_SHA" --require-passed',
         "python scripts/audit_python_dependencies.py --runtime-only",
         "python -m mkdocs build --strict",
     ):
@@ -315,9 +327,15 @@ def test_frontend_network_and_theme_boundaries() -> None:
     assert "const animate = () =>" not in viewport
 
 
-def test_api_documentation_covers_real_studio_routes() -> None:
-    server = read("packages/mechagent/src/mechagent/ui/server.py")
+def test_api_documentation_covers_real_studio_routes(tmp_path: Path) -> None:
+    app = create_studio_app(tmp_path / "studio.yaml")
+    routes = {
+        f"{method.upper()} {path}"
+        for path, operations in app.openapi()["paths"].items()
+        if path.startswith("/api/v1/")
+        for method in operations
+    }
     guide = read("docs/studio_ui.md")
-    routes = re.findall(r'@app\.(?:get|post)\("(/api/[^\"]+)"', server)
+    documented = set(re.findall(r"^\| `([A-Z]+ /api/v1/[^`]+)` \|", guide, re.MULTILINE))
     assert routes
-    assert all(route in guide for route in routes)
+    assert documented == routes

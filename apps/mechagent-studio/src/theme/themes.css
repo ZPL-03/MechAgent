@@ -25,6 +25,10 @@
   --color-info-surface: #eaf0fb;
   --color-focus-ring: #245fc0;
   --color-viewport-bg: #e9edf1;
+  --color-cad-face: #9aaec4;
+  --color-cad-edge: #344257;
+  --color-cad-fixed: #347386;
+  --color-cad-loaded: #a5631d;
   --color-viewport-grid: #c1cbd5;
   --color-field-low: #255bbb;
   --color-field-mid: #53c8ba;
@@ -60,6 +64,10 @@
   --color-info-surface: #29374c;
   --color-focus-ring: #9fbef4;
   --color-viewport-bg: #171c22;
+  --color-cad-face: #a1b1c4;
+  --color-cad-edge: #344257;
+  --color-cad-fixed: #55a3b6;
+  --color-cad-loaded: #cc8f4e;
   --color-viewport-grid: #38424e;
   --shadow-sm: none;
   --shadow-md: 0 8px 24px #00000030;

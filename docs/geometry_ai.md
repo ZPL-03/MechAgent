@@ -1,144 +1,74 @@
-# 几何建模与网格边界
+# CAD 导入、区域和网格
 
-本文定义 MechAgent 的几何职责、自动化建模边界、CAD 导入路径、网格可信条件和相关开源项目的使用位置。它与[能力与自然语言解析](capabilities.md)、[求解器、网格与后处理](solver_mesh.md)和[长周期开发计划书](development_plan.md)配合使用；求解器数值验证见对应专题。
+MechAgent 支持参数化结构与 CAD 实体两条路径。参数化路径按[能力目录](capabilities.md)定义的尺寸和特征生成梁、壳或实体网格。CAD 实体路径保留导入几何的面、边与零件归属，通过区域绑定连接网格、载荷和约束。
 
-## 工程结论
+## 导入与检查
 
-自然语言可以帮助选择几何模板、补全参数、生成参数化 CAD 脚本和解释检查结果。复杂工程 CAD 的验收依据包括结构化意图、受控几何生成或导入、确定性几何检查、区域绑定、网格质量检查和求解验证；任一步失败都保留诊断并停止后续求解。
+`gmsh-occ` 通过 Gmsh OpenCASCADE 读取 STEP、IGES 和 BREP。摘要使用毫米坐标；无单位的形体按毫米解释。`CADArtifact` 记录源文件格式、大小、SHA-256、单位及拓扑摘要。拓扑实体包含包围盒、中心、几何度量和子实体 ID。零件摘要记录体积、边界面及边的归属。拓扑 ID 在同一摘要内复用，不能跨 CAD 版本直接重用。
 
-`text-to-cad` 对本项目有帮助，适合接入为隔离的几何生成后端或脚本生成参考：它能使用 build123d/OpenCASCADE 生成可编辑 Python 和 STEP 等实体文件。MechAgent 仍需独立执行 CAD 内核、区域语义、网格质量和求解验证；其上游 FEA 路径与 MechAgent 当前的 C3D8R/C3D4、结果字段和案例契约存在接口差异。
+`GeometryValidation` 记录实体封闭性、包围盒、拓扑层级、零件归属、源文件及区域引用的检查结果。封闭性依据面边使用次数检查；几何测量、制造约束和自相交需要相应的独立检查。`execution_ready=false` 的形体可查看摘要，不能进入直接网格。
 
-当前仓库没有把 `text-to-cad` 作为运行时依赖，也没有声称已经提供其适配器。接入前应先建立隔离 Python 3.13 运行时和最小 CLI 边界，再把生成脚本、STEP 文件、版本和哈希交给 MechAgent 的几何门禁。
+启用 `cad.healing` 且文件包含一个三维实体时，导入调用 OpenCASCADE `healShapes()`。多实体文件保留原始零件拓扑，水密性按各三维实体的边界分别检查。几何总面积按唯一 CAD 面求和，包含共享面。摘要与网格使用相同的修复条件；拓扑摘要不一致时停止网格生成。`min_feature_size` 不参与 Gmsh 导入和网格生成。
 
-## 当前两条几何路径
+## 文件静力案例 {#cad-file-case}
 
-### 参数化仿真几何
+`CADCaseInput` 绑定原始 CAD 文件、材料、网格、用户确认的表面和静力载荷序列。文件上限为 8 MiB，拓扑实体最多 4,096 个。单实体接受 STEP（`.step`、`.stp`）、IGES（`.iges`、`.igs`）或 BREP（`.brep`）。多实体只接受通过几何校验且经共享面连通的 BREP，须按[材料分区与共节点连接](#material-partitions)确认。独立面、未连通实体和未通过校验的几何只供检查。Studio 的显示三角片由导入会话按拓扑面生成，体网格在作业执行时生成。
 
-自然语言或结构化输入经过 `static_parser.py` 生成 `ModelParams`。当前发布范围包含：
+```powershell
+python -m mechagent.cli cad inspect model.step
+python -m mechagent.cli cad run model.step cad-case.json
+```
 
-| 几何族 | 参数化网格 | 当前求解范围 |
-| --- | --- | --- |
-| 悬臂梁 | 结构化线网格，B31 | 端部集中力或全跨均布线载荷，一端固支 |
-| 矩形薄板 | Gmsh 壳网格，S4 | 四边简支，均布压力 |
-| 圆孔、多孔、长圆槽孔薄板 | Gmsh OCC 壳网格，S3/S4 | 外边界简支，孔边自由，均布压力 |
-| 矩形实体块 | 结构化六面体，C3D8R | 一端固定，端面轴向压力或合力 |
+`cad inspect` 输出 `source`、`geometry`、`validation` 和 `solve_blockers`。使用同一配置预览与执行，从 `geometry.topology_entities` 查找 `dimension=2` 的面，结合面积、中心和方向候选确认区域。`cad-case.json` 使用以下字段：
 
-这条路径的几何是有限集合中的参数模型，范围覆盖既定参数；STEP 特征历史、自由曲面、装配约束和用户 CAD 原始拓扑由真实 CAD 路径处理。
+| 字段 | 含义 |
+| --- | --- |
+| `kind`、`schema_version`、`case_id` | `cad`、`1`、案例标识。标识以英文字母开头，最多 64 个字符，可包含字母、数字、下划线和连字符。 |
+| `source` | 预览返回的 `format`、`sha256` 和 `topology_digest`。 |
+| `fixed_faces`、`loaded_faces` | 固定面和受载面各至少一个，最多 256 个。每组面标识唯一，两组互不重叠。固定面约束三个平移自由度。 |
+| `material` | 各向同性弹性材料的 `E`（MPa）、`nu`（无量纲）和 `rho`（t/mm³）。多实体的分区材料可引用该项。 |
+| `cad_partition` | 多实体必填、单实体省略。`materials` 按实体 ID 赋值，`null` 引用 `material`；`shared_face_ids` 列出确认的全部共享面。 |
+| `element_type`、`seed_size` | `C3D4` 或 `C3D10`，全局目标尺寸为正值（mm）。网格规模满足[文件案例输出预算](local_setup.md#static-output-budget)。 |
+| `load` | `type=force` 时指定 `magnitude`（N）和全局三分量 `direction`，合力分配到全部受载面；`type=normal_pressure` 时只指定 `magnitude`（MPa），正值指向实体内部。 |
+| `load_steps` | 可省略，默认一个满载步，时长为 1。显式序列包含 1–16 个分析步，执行时共用同一网格、材料、固定面和受载面。 |
+| `solver` | `calculix` 或 `abaqus`。 |
 
-### 真实 CAD 拓扑路径
+`load_steps` 的 `sequence` 从 1 连续编号，决定执行顺序。`step_id` 以英文字母开头，最多 64 个字符，可包含字母、数字、点、下划线和连字符；名称不区分大小写，必须唯一。`load_scale` 为非负有限数，0 表示卸载。`duration` 是正的静力伪时间，所有步骤的累计时间必须有限且严格递增。每步使用一个线弹性静力增量和统一的场量输出，材料、约束和载荷类型在步间保持一致。例如，先施加规定载荷，再卸载：
 
-`GmshCADKernel` 通过 Gmsh OpenCASCADE 导入 STEP、IGES 和 BREP，计算源文件 SHA-256、包围盒、体积、表面积、实体/面/边计数、封闭性、按三维实体划分的零件摘要、当前摘要内可复现的拓扑实体和六个包围盒方向的区域候选。导入结果同时生成 `CADArtifact`、`GeometryValidation` 和 `RegionBinding`；校验结果明确记录包围盒、实体水密性、拓扑关系、零件归属、源完整性和区域引用状态。零件摘要包含三维实体 ID、包围盒、体积、边界面 ID 和边 ID；区域候选同时记录候选面所属的零件 ID。`GeometryAgent` 将摘要转换为 `GeometryCandidate`，再由自然语言补全材料、载荷和边界。案例提升会核对区域拓扑 ID 是否存在于同一摘要，面区域使用二维实体，`all_edges` 使用一维实体，并把零件归属写入 `RegionSpec.part_ids`；不满足条件的区域保持 `unknown`。`execution_ready=false` 的几何只用于检查或人工确认，直接网格会明确失败。
+```json
+{
+  "load_steps": [
+    {"step_id": "load", "sequence": 1, "load_scale": 1, "duration": 0.25},
+    {"step_id": "unload", "sequence": 2, "load_scale": 0, "duration": 0.5}
+  ]
+}
+```
 
-`gmsh-cad-inp` 从受控 CAD 源重新导入三维实体，生成一阶 C3D4 四面体网格，并把案例投影中的 `metadata.case_regions` 与 CAD 候选区域映射为节点集合。它检查源文件哈希、拓扑摘要、区域拓扑 ID、面/边维度、必需区域和 Gmsh `minSICN` 质量；缺少受控源、拓扑漂移、区域未映射或质量低于阈值时失败，不回退为包围盒网格。多个实体可生成带零件归属和 `unconnected_parts` 标记的检查网格；求解器在缺少连接或接触契约时拒绝该模型。
+服务在入队前校验文件摘要、拓扑、外部面和分区，执行端读取归档文件并复核。文件或导入条件变化后须重新确认。CLI 和 `MechAgent.inspect_cad()`、`MechAgent.run_cad_case()` 在本机执行；[Studio CAD 文件](studio_ui.md#studio-cad-file)使用作业队列和对象归档。
 
-当前真实证据覆盖确定性实体和带贯穿圆孔实体；以下能力尚未发布：
+## 案例区域
 
-- 任意装配体、接触关系、薄壁壳、开放曲面或非流形几何的直接求解；
-- 几何意图、设计历史和工程特征的可靠恢复；
-- 自动删除小孔、短边、圆角、倒角或其他特征；
-- 任意区域名称到 CAD 面的长期稳定映射；当前 ID 只在相同摘要和导入配置下有效；
-- 任意 CAD 单元族、二阶四面体、六面体主导网格或跨网格后处理等价性。
+`GeometryAgent` 根据几何摘要创建 `GeometryCandidate`。包围盒的薄度和细长比用于建议几何类型，材料、载荷和约束由用户补全。实体路径从 CAD 重新生成网格；梁、薄板的参数模型使用所选类型的解析参数与网格，不能保留任意 CAD 拓扑。
 
-包围盒尺寸只能生成候选几何类型；特征识别需要拓扑和几何检查。梁、板和实体的推断在薄度和细长比改变时可能与工程意图不一致，必须由用户或后续约束确认。
+`SimulationCase.regions` 用 `RegionSpec` 记录名称、类型、来源、置信度和拓扑 ID。显式绑定覆盖同名候选，未声明区域可使用置信度不低于 0.80 的唯一映射。方向候选包含 `x_min`、`x_max`、`y_min`、`y_max`、`z_min` 和 `z_max`；例如 `root` 对应 `x_min`，`end_face` 对应 `x_max`。用户可为同一案例绑定其他命名区域。一组面可作为一个区域，边区域可用于局部尺寸场和节点集合。歧义、缺失或零件归属冲突时停止执行并返回对应区域。
 
-## 复杂几何的可实现性
+## 实体网格
 
-“复杂几何”需要按几何来源、拓扑结构和分析语义分别判断：
+`gmsh-cad-inp` 核对源文件和拓扑摘要，生成四面体网格。C3D4 使用四个顶点；C3D10 在每条边增加中节点，边界中节点沿 CAD 投影。文件案例通过 `element_type` 选择单元，底层 `SimulationCase` 使用 `model.mesh.element_type`。适配器核对 Gmsh `minSICN` 和二次单元最小雅可比行列式。适配器将每个外部面片绑定到唯一的 CAD 面及所属实体，检查面片节点连接、体单元归属和外表面覆盖。网格 INP 保存 CAD 来源、拓扑及网格内容摘要、外表面与共享面映射、区域引用及 CAD 面积。节点坐标在 CalculiX 与 Abaqus 共用的 INP 中按每项最多 20 字符写入，保留可容纳的有效位。归档只含部分外表面映射时，未映射面片上的节点缺少表面对应依据。`MeshResult.metadata.face_areas` 分别记录 CAD 面积、三角网格面积和面片数量；`MeshProvenance` 保存网格器、尺寸、质量、区域和文件摘要。
 
-| 类型 | 自动化组件可以承担的工作 | 当前可信边界 |
-| --- | --- | --- |
-| 规则零件、梁、板和孔槽参数模型 | 从自然语言提取参数、选择模板、生成候选脚本和解释检查结果 | 当前参数化模型可以进入既有网格与结构静力验证；仍受尺寸、材料、边界和载荷契约约束 |
-| 单一封闭 BRep 实体、区域清晰的 STEP | 生成导入候选、补全分析意图、绑定已确认的面/边并调用直接网格 | 当前 `gmsh-cad-inp` 的证据范围是受控三维实体和有限区域映射；其他 CAD 需要独立证据 |
-| 装配体、薄壁件、自由曲面、非流形或接触结构 | 生成候选分解、提出区域和网格策略、整理人工复核清单 | 装配约束、接触语义、薄壁壳建模和稳定载荷区域需要人工确认或独立研究流程 |
+材料和连接使用源摘要中的三维实体及共享面 ID；载荷和位移约束绑定外部面。面法向压力、约束和反力规则见[求解器、网格与后处理](solver_mesh.md)。
 
-自然语言生成复杂 CAD 的可行性取决于几何约束、特征表达和验证覆盖。可靠路线是让模型生成受约束的参数/特征程序，把 OpenCASCADE 等内核当作确定性执行器，再用几何回读、区域绑定、网格质量、反力平衡和网格收敛逐级筛选候选。拓扑或物理语义无法确认时，系统保留候选并进入人工确认状态。
+## 材料分区与共节点连接 {#material-partitions}
 
-## CAD 清理的当前含义
+`CADCaseInput.cad_partition` 与 `SimulationCase.model.cad_partition` 使用 `CADPartitionSpec`。每个三维实体 ID 对应一项 `MaterialSpec`；`null` 引用案例的主材料。文件案例使用 N-mm-MPa；通用 `SimulationCase` 按声明的单位换算。`shared_face_ids` 必须与源 BREP 的全部双侧共享面一致，并将所有实体连成一个求解域。连接依据相同拓扑 ID 的两侧归属。几何位置重合的独立面不形成连接。
 
-当前 `healing=True` 且导入结果为单个三维实体时，Gmsh OCC 导入摘要路径会调用 `healShapes()`；多实体文件跳过该操作，以保留零件拓扑，摘要通过 `healing_applied=false` 明确记录。多实体直接网格只生成检查网格，不提供连接、接触或装配约束语义。该操作属于内核级形体修复尝试，完整 CAD 清理还需要特征处理、尺寸容差和区域回归证据。摘要中的 `watertight` 由面边使用次数检查得到，作为当前导入形体的门禁信号；制造性、几何精度和物理边界需要单独验证。
+每个单元恰好归属一个实体。网格和求解输入核对分区覆盖、每体连通性及共享面片的两侧邻接；C3D10 还核对共用边的中节点。共享面不能用作外部载荷或位移约束。INP 面映射的 schema v1、v2 分别表示单实体和多实体 C3D4 网格；schema v3 保存 C3D10 网格的六节点面片，可包含多实体分区。
 
-`healing` 可能影响导入后的拓扑摘要，因此生成候选和直接网格必须使用相同的配置；网格适配器发现源文件哈希或拓扑摘要不一致时会拒绝执行。
+| `connection_semantics` | 含义 |
+| --- | --- |
+| `single_part` | 单实体网格 |
+| `unconnected_parts` | 实体间无共享面，供检查使用 |
+| `shared_faces_unbound` | 网格含共享面，案例缺少材料与连接声明 |
+| `shared_nodes` | 网格与案例声明的共节点连接一致 |
 
-`CADConfig.min_feature_size` 在 core schema 中存在，但当前 Gmsh 适配器没有使用它执行去特征，因此文档和产品界面不得把它描述成已经生效的自动去特征参数。后续实现去特征时，需要把原始文件、修复后文件、操作列表、尺寸容差、体积/面积变化和区域映射变化写入可审计的修复报告；没有这些证据时只能报告“已尝试修复”或“未执行去特征”。
-
-## 几何候选生成与验证闭环
-
-复杂几何应采用“意图约束—候选生成—确定性检查—接受版本”的闭环：
-
-1. 把自然语言转换为结构化意图：单位、坐标系、零件和装配关系、尺寸、特征、约束、制造限制、材料、载荷区域、边界区域和分析类型。
-2. 从受控 primitive、参数化零件模板或已有 CAD 特征检索候选，不让模型直接决定未定义的拓扑细节。
-3. 在隔离运行时调用 build123d、CadQuery、FreeCAD 或其他明确登记的 CAD 后端，生成脚本和 CAD 文件；脚本、依赖版本和输入参数必须留存。
-4. 对候选执行确定性检查：实体数量、封闭性、自由边、自相交、体积、面积、包围盒、关键尺寸、孔径、圆角、最小壁厚、干涉、间隙、连通性和材料/制造约束。
-5. 导出 STEP/BREP 后重新导入回读，比较体积、面积、包围盒、关键特征和拓扑摘要；回读失败或漂移超过容差时拒绝候选。
-6. 把具体失败诊断反馈给生成器进行有限次数的重试；每次重试都保存输入、诊断和输出哈希。
-7. 只有满足几何门禁的候选才进入 `accepted` 状态，并绑定几何版本、源文件哈希、内核和修复报告。
-8. 进入网格阶段后，检查 CAD 区域映射、节点/单元集合、质量分布、局部尺寸场、反力平衡和网格收敛；这些检查与求解状态分别记录。
-9. 对多解、歧义区域、复杂曲面和高风险特征保留人工确认门禁。
-
-这条闭环允许 AI 参与建模，工程正确性由可复核产物和确定性检查判断。视觉相似度、脚本执行状态和体积接近度只能作为候选信息，接受复杂 CAD 还需完成几何、区域、网格和求解门禁。
-
-## 建议的数据契约
-
-下列对象构成当前 CAD 导入和区域映射的版本化契约；几何修复报告和网格收敛仍需独立扩展：
-
-| 对象 | 必须记录的事实 | 进入下一阶段的条件 |
-| --- | --- | --- |
-| `CADArtifact` | 源路径、格式、单位、源文件大小与 SHA-256、拓扑摘要、摘要指纹 | 文件可读、来源可追踪、摘要版本一致 |
-| `GeometryValidation` | 包围盒、实体水密性、拓扑父子关系、零件归属、源完整性、区域引用、错误和警告 | 所有当前必需检查通过且 `execution_ready=true` |
-| `RegionBinding` | 语义名、拓扑 ID、维度、零件归属、置信度和歧义原因 | 每个载荷/边界区域唯一映射且摘要版本匹配 |
-| `MeshProvenance` | 网格器和版本、CAD 摘要、单元类型、尺寸场、质量指标、区域集合、收敛状态 | 网格文件存在、质量门禁和区域门禁通过 |
-
-`MeshProvenance` 已作为版本化 core 契约由 `MeshAgent` 在成功网格后生成，记录案例标识、几何类型、网格器、种子尺寸、单元类型、网格文件 SHA-256、质量指标、质量门禁、区域名称、实体数量、零件 ID、连接语义以及可用的 CAD 源摘要和拓扑摘要；`SolverAgent` 将其随求解摘要传递。该对象不证明网格收敛、CAD 修复报告或跨网格器等价性。`CADGeometrySummary`、`GeometryCandidate`、`RegionCandidate` 和 `MeshResult.metadata` 继续作为兼容输入和诊断扩展。
-
-## 开源项目调研与采用边界
-
-下表以指定提交的公开仓库代码、README、许可证和运行说明为依据，用于说明可选技术路线和接入边界。四个 Star 项目的参考提交为：`earthtojake/text-to-cad@8ea2434`、`cathrynlavery/diagram-design@f6db0de`、`mattpocock/skills@5863806`、`morluto/rea@9c86465`。公开仓库会继续变化，许可证和依赖版本以实际接入时的复核结果为准。
-
-| 项目 | 可借鉴内容 | MechAgent 的使用边界 |
-| --- | --- | --- |
-| [`earthtojake/text-to-cad`](https://github.com/earthtojake/text-to-cad) | Agent 生成 Python、build123d/OpenCASCADE、STEP/GLB/STL/3MF 导出、制造检查和本地 CAD 工作流 | 作为隔离生成后端或 workflow 参考；需要独立 Python 3.13 环境适配，FEA 契约需通过 MechAgent 适配层转换。MIT |
-| [`amagine-ai/Amagine3D`](https://github.com/amagine-ai/Amagine3D) | 语义场景、特征/接口、候选设计、测量检查和接受版本 | 借鉴候选/接受状态和几何检查闭环；不直接复制其依赖。Apache-2.0 |
-| [`Pan-Chera/Multi-Agent-CAD`](https://github.com/Pan-Chera/Multi-Agent-CAD) | 多 Agent 规划、受约束生成、测试时计算和 CAD benchmark | 借鉴任务分解、重试和 benchmark 结构；先核对依赖和工程证据。MIT |
-| [`gumyr/build123d`](https://github.com/gumyr/build123d) | Python 参数化 BRep 和 OpenCASCADE 形体生成 | 作为候选生成后端；生成结果必须经过 MechAgent 几何门禁。Apache-2.0 |
-| [`CadQuery/cadquery`](https://github.com/CadQuery/cadquery) | 参数化 Python CAD、STEP/DXF 交换 | 作为与 build123d 并列的可选后端；网格和求解通过 MechAgent 契约衔接。Apache-2.0 |
-| [`Open-Cascade-SAS/OCCT`](https://github.com/Open-Cascade-SAS/OCCT) | BRep、布尔、数据交换和 shape healing 的底层能力 | 用于定义 CAD 内核能力边界和修复证据；许可证与动态链接方式需单独审查。LGPL-2.1/商业许可 |
-| [`FreeCAD/FreeCAD`](https://github.com/FreeCAD/FreeCAD) | 完整参数化 CAD、Python API、人工复核和导入导出 | 作为重量较大的可选人工复核后端，不作为默认运行时。LGPL-2.1 |
-| [`live-clones/gmsh`](https://github.com/live-clones/gmsh) | OCC 导入、网格尺寸场、质量评估和实体网格 | 当前实现的 Gmsh 适配器参考；通用 CAD 修复仍需单独实现和验收。 |
-| [`NGSolve/netgen`](https://github.com/NGSolve/netgen) | BRep/STL 到四面体网格和高阶单元研究 | 可用于独立网格后端实验；必须重新实现区域映射和结果契约。LGPL-2.1 |
-| [`SadilKhan/Text2CAD`](https://github.com/SadilKhan/Text2CAD) | 文本到顺序 CAD 特征序列的数据集和研究模型 | 研究 benchmark，不进入生产几何后端。 |
-| [`dafei-qin/ParaCAD`](https://github.com/dafei-qin/ParaCAD) | 参数曲面 BRep 生成研究 | 研究资料，成熟度不足以支撑发布能力。 |
-| [`Adam-CAD/CADAM`](https://github.com/Adam-CAD/CADAM) | 浏览器交互、OpenSCAD WASM、文本/图像到参数化模型 | 可参考交互和 benchmark；GPL-3.0 代码需保持独立分发，许可证兼容性单独审查。 |
-| [`Tencent-Hunyuan/Hunyuan3D-2`](https://github.com/Tencent-Hunyuan/Hunyuan3D-2)、[`microsoft/TRELLIS`](https://github.com/microsoft/TRELLIS)、[`VAST-AI-Research/TripoSR`](https://github.com/VAST-AI-Research/TripoSR) | 概念形体、mesh/asset 生成和视觉入口 | 输出缺少工程 BRep、参数、区域语义和有限元拓扑证据，需经过 CAD 重建与验证后再进入结构求解。 |
-
-### 相关开源项目的定位
-
-- `diagram-design` 是 Agent Skill 和 HTML/SVG 视觉规范，适合用于架构图、工作流图、验证闭环图和 Studio 帮助内容。图形属于解释性产物，数据来源仍来自代码和证据清单；CAD 和网格生成由其他工具负责。
-- `mattpocock/skills` 是面向工程开发的可组合技能集合，强调需求澄清、共享术语、规格、TDD、故障诊断和架构改进。其内容适合转化为 MechAgent 的开发流程和文档规则，运行时行为仍由本项目代码和测试定义。
-- `morluto/rea` 是本地 MCP 逆向工程和证据工作流，强调工具提供者、快照、证据和结果限制。对 MechAgent 的参考价值是为 CAD/网格/求解工具保留来源、版本、原始诊断和可复现快照；其逆向工程能力与 CAE 几何能力属于不同问题域。
-- `text-to-cad` 是四个项目中直接涉及实体 CAD 生成的项目。接入路径为“生成候选—回读检查—区域绑定—网格门禁”，自然语言到 STEP 的单次运行只产生候选文件。
-
-## 网格可信条件
-
-网格阶段至少需要同时回答四个问题：
-
-1. 网格是否来自正确的几何版本和单位？
-2. 载荷、边界和材料区域是否映射到正确的面、边、节点或单元集合？
-3. 单元质量、局部特征分辨率和自由度约束是否满足求解器契约？
-4. 结果是否经过反力平衡、参考解和网格收敛检查？
-
-当前 C3D8R 参数化实体与 C3D4 直接 CAD 实体属于不同路径，各自的网格数量、质量和结果字段分别验收。跨工具比较还必须保持同一 `SimulationCase`、单位、坐标系、边界、载荷、结果位置和误差阈值。
-
-## 路线与成熟度门禁
-
-| 阶段 | 目标 | 进入条件 |
-| --- | --- | --- |
-| P0 事实收敛 | 统一术语、能力矩阵、脚本职责和文档入口 | 代码、测试和文档不互相夸大 |
-| P1 几何产物 | 版本化 CAD artifact、几何验证和修复报告 | 文件哈希、单位、坐标系和回读结果齐全 |
-| P2 参数化建模 | 隔离生成器、模板检索、有限重试和接受版本 | 候选几何检查与 benchmark 通过 |
-| P3 CAD 修复与去特征 | 可解释的 healing、defeaturing 和特征识别 | 体积/区域/拓扑变化可审计，失败显式暴露 |
-| P4 直接 CAD 网格 | 多实体、局部尺寸场、区域绑定和质量门禁 | 代表性实体、孔、薄壁和曲面案例通过 |
-| P5 网格与结果可信 | 网格收敛、反力平衡、跨工具语义比较 | 每个公开能力具有参考误差和运行证据 |
-| P6 复杂结构 | 薄壁、装配、接触、非线性或多物理 | 每个物理域独立建立契约和基准 |
-| P7 研究型生成模型 | Text2CAD、BRep/mesh 生成和数据集实验 | 研究报告与生产能力严格隔离 |
-
-“研究”“可执行”“可验证”“发布”是四个不同状态。生成文件、启动网格器和完成求解分别记录；进入“可验证”或“发布”还需要对应的检查和证据。
+共节点连接适用于各向同性线弹性静力。接触、独立网格间的绑定及自动装配组合属于独立能力。双后端参考算例见[验证与质量门禁](validation.md)。

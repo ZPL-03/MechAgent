@@ -90,8 +90,8 @@ def test_import_model_is_a_fixed_template() -> None:
                 _ = shape
                 return _summary()
 
-            def import_model(self, source: Path) -> Any:  # 覆盖模板方法 -> TypeError
-                _ = source
+            def import_model(self, source: Path, *, include_surface: bool = False) -> Any:
+                _ = source, include_surface
                 raise NotImplementedError
 
 

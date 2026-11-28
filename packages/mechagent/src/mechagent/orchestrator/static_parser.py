@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Iterable
 from typing import Optional
 
 from mechagent.core.cad import GeometryCandidate
-from mechagent.core.materials import match_builtin_material
+from mechagent.core.materials import AmbiguousMaterialError, match_builtin_material
 from mechagent.core.models import (
     AnalysisSpec,
     AnalysisType,
@@ -21,17 +23,51 @@ from mechagent.core.models import (
     MeshSpec,
     ModelParams,
 )
+from mechagent.orchestrator.intent import RequestInputError
 
-_NUMBER = r"[-+]?(?:(?:\d+(?:\.\d*)?)|(?:\.\d+))(?:e[-+]?\d+)?"
+_NUMBER = r"[-+]?(?:(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?)|(?:\.\d+))(?:e[-+]?\d+)?"
+_NUMBER_TOKEN = rf"(?<![\d.])(?<!\d,)({_NUMBER})(?![\d.]|e[-+]?\d)"
+_ASSIGN = r"\s*(?:为|是|=|:|：)?\s*"
+_UNIT_END = r"(?![a-z0-9_²³^/%·µμ]|\s*[/^²³·]|每|平方|立方)"
 _LENGTH_UNITS = "毫米|厘米|米|mm|cm|m"
 _FORCE_UNITS = "千牛|牛|kn|n"
 _DIMENSION_SEPARATOR = r"[xX×*]"
 _PLATE_KEYWORDS = "矩形薄板|矩形板|薄板|板|plate"
 _SOLID_KEYWORDS = "长方体|矩形体|实体|块体|solid|block|prism"
+_SLOT_KEYWORDS = r"长圆槽孔|长圆孔|槽孔|腰型孔|slotted\s+hole|slot|obround"
+# 尺寸省略单位时按同一组尺寸的单位解释；显式单位必须完整匹配。
+_OTHER_LENGTH_UNITS = "英寸|英尺|微米|纳米|分米|公里|千米|平方|立方"
+_COMPACT_UNIT = rf"[a-z0-9²³^/%·µμ]{{1,16}}?|{_LENGTH_UNITS}|{_OTHER_LENGTH_UNITS}"
+_DIMENSION_PART = rf"{_NUMBER_TOKEN}\s*({_COMPACT_UNIT})?\s*{_DIMENSION_SEPARATOR}\s*"
 _PRESSURE_UNITS = (
     r"n\s*/\s*mm(?:\^?2|²)|n\s*/\s*cm(?:\^?2|²)|n\s*/\s*m(?:\^?2|²)|"
     r"kn\s*/\s*m(?:\^?2|²)|n\s*/\s*平方毫米|n\s*/\s*平方厘米|"
     r"n\s*/\s*平方米|kn\s*/\s*平方米|mpa|kpa|pa|兆帕|千帕|帕"
+)
+
+_MODULUS_LITERAL = re.compile(
+    rf"(?:弹性模量|杨氏模量|young'?s modulus|\bE\b){_ASSIGN}{_NUMBER_TOKEN}", re.IGNORECASE
+)
+_MODULUS_UNITS = r"gpa|mpa|n\s*/\s*mm(?:\^?2|²)|n\s*/\s*平方毫米|吉帕|兆帕"
+_LOAD_PREFIX = re.compile(
+    rf"{_NUMBER_TOKEN}(?P<space>\s*)"
+    rf"(?P<unit>{_PRESSURE_UNITS}|{_FORCE_UNITS}|psi|lbf|bar|gpa|吉帕|磅力)",
+    re.IGNORECASE,
+)
+_LOAD_UNIT = re.compile(
+    rf"(?:(?P<pressure>{_PRESSURE_UNITS})|"
+    rf"(?P<force>{_FORCE_UNITS})(?:\s*/\s*(?P<length>{_LENGTH_UNITS}))?){_UNIT_END}",
+    re.IGNORECASE,
+)
+_DEFAULT_UNIT_FOLLOWERS = re.compile(
+    r"(?:of|with|and|for|thick|wide|long|steel|aluminum|aluminium|plate|solid|block|prism|"
+    r"beam|cantilever|static)\b",
+    re.IGNORECASE,
+)
+_SLOT_NAMED_PAIR = re.compile(
+    rf"(?:{_SLOT_KEYWORDS})\s*(?:的)?\s*(?:长|长度|槽长|length){_ASSIGN}{_NUMBER_TOKEN}"
+    rf"\s*({_COMPACT_UNIT})?\s*[,，、]\s*(?:宽|宽度|槽宽|width){_ASSIGN}{_NUMBER_TOKEN}",
+    re.IGNORECASE,
 )
 
 
@@ -87,9 +123,7 @@ def looks_like_static_request(request: str) -> bool:
             "deformation",
         )
     )
-    has_static = has_static or _extract_line_load(request) is not None
-    has_static = has_static or _extract_point_force(request) is not None
-    has_static = has_static or _extract_pressure(request) is not None
+    has_static = has_static or _LOAD_PREFIX.search(request) is not None
     has_geometry = bool(_detect_geometry_types(request))
     has_action = any(
         keyword in request
@@ -141,10 +175,6 @@ def parse_static_model_params(request: str) -> ModelParams:
         'beam'
     """
 
-    if not looks_like_static_request(request):
-        msg = "自然语言入口支持结构静力分析请求。"
-        raise ValueError(msg)
-
     geometry_types = _detect_geometry_types(request)
     if len(geometry_types) > 1:
         msg = (
@@ -152,7 +182,7 @@ def parse_static_model_params(request: str) -> ModelParams:
             f"{'、'.join(_geometry_type_label(item) for item in geometry_types)}。"
             "请拆分为单个仿真任务，或用分号、句号、换行分隔多个完整任务。"
         )
-        raise ValueError(msg)
+        raise RequestInputError("ambiguous_request", msg, ("单一几何类型",))
 
     geometry_type = geometry_types[0] if geometry_types else None
     if geometry_type is GeometryType.BEAM:
@@ -162,8 +192,7 @@ def parse_static_model_params(request: str) -> ModelParams:
     if geometry_type is GeometryType.SOLID:
         return parse_static_solid_model_params(request)
 
-    msg = "结构静力分析缺少必要参数: 几何类型。"
-    raise ValueError(msg)
+    raise RequestInputError.missing("结构静力分析", ("几何类型",))
 
 
 def build_static_request_from_geometry(candidate: GeometryCandidate, completion: str) -> str:
@@ -234,32 +263,9 @@ def parse_static_model_params_from_geometry(
 
     request = build_static_request_from_geometry(candidate, completion)
     params = parse_static_model_params(request)
-    cad_geometry = {
-        "source_format": candidate.source_format,
-        "source_path": candidate.source_path,
-        "source_sha256": candidate.source_sha256,
-        "topology_digest": candidate.topology_digest,
-        "watertight": candidate.watertight,
-        "healing_applied": candidate.healing_applied,
-        "bbox_min": list(candidate.bbox_min),
-        "bbox_max": list(candidate.bbox_max),
-        "region_candidates": [item.model_dump(mode="json") for item in candidate.region_candidates],
-        "topology_entities": [item.model_dump(mode="json") for item in candidate.topology_entities],
-        "parts": [item.model_dump(mode="json") for item in candidate.parts],
-        "artifact": candidate.artifact.model_dump(mode="json") if candidate.artifact else None,
-        "geometry_validation": (
-            candidate.geometry_validation.model_dump(mode="json")
-            if candidate.geometry_validation
-            else None
-        ),
-        "region_bindings": [item.model_dump(mode="json") for item in candidate.region_bindings],
-    }
-    metadata = {
-        **params.metadata,
-        "geometry_source": "cad",
-        "cad_geometry": cad_geometry,
-    }
-    return params.model_copy(update={"metadata": metadata})
+    return params.model_copy(
+        update={"metadata": {**params.metadata, **candidate.to_model_metadata()}}
+    )
 
 
 def _format_length(value: float) -> str:
@@ -310,7 +316,8 @@ def split_static_simulation_requests(request: str) -> tuple[str, ...]:
         for segment in segments
         if _detect_geometry_type(segment) is not None and looks_like_static_request(segment)
     )
-    if len(executable_segments) >= 2:
+    # 无法分配的子句可能描述载荷或约束，不能在拆分时省略。
+    if len(executable_segments) >= 2 and len(executable_segments) == len(segments):
         return executable_segments
     return (request.strip(),)
 
@@ -332,18 +339,14 @@ def detect_static_missing_fields(request: str) -> list[str]:
         ['梁长', '矩形截面尺寸', '材料']
     """
 
-    geometry_types = _detect_geometry_types(request)
-    if len(geometry_types) > 1:
-        return ["单一几何类型"]
-
-    geometry_type = geometry_types[0] if geometry_types else None
-    if geometry_type is GeometryType.BEAM:
-        return _missing_beam_fields(request)
-    if geometry_type is GeometryType.PLATE:
-        return _missing_plate_fields(request)
-    if geometry_type is GeometryType.SOLID:
-        return _missing_solid_fields(request)
-    return ["几何类型"]
+    try:
+        parse_static_model_params(request)
+    except RequestInputError as exc:
+        return list(exc.missing_fields)
+    except ValueError:
+        # 无效值和模型约束由统一执行校验报告，不能归入缺参。
+        return []
+    return []
 
 
 def parse_static_beam_model_params(request: str) -> ModelParams:
@@ -370,21 +373,34 @@ def parse_static_beam_model_params(request: str) -> ModelParams:
         msg = "自然语言解析器支持结构静力梁分析请求。"
         raise ValueError(msg)
 
-    missing = _missing_beam_fields(request)
+    _ensure_text_scope(request, GeometryType.BEAM)
     length = _extract_named_length(request, ("梁长", "长度", "长", "length", "l"))
     section = _extract_rectangular_section(request)
     material = _extract_material(request)
-    load = _extract_load(request)
-
-    if missing:
-        msg = f"静力梁分析缺少必要参数: {'、'.join(missing)}。"
-        raise ValueError(msg)
+    amount = _extract_magnitude(request, (LoadType.FORCE, LoadType.LINE_LOAD))
+    direction = _extract_load_direction(request, GeometryType.BEAM) if amount else None
+    _require_inputs(
+        "静力梁分析",
+        (length is not None, "梁长"),
+        (section is not None, "矩形截面尺寸"),
+        (material is not None, "材料"),
+        (_has_fixed_root(request), "固支边界"),
+        (amount is not None, "载荷"),
+        (amount is None or direction is not None, "载荷方向"),
+    )
 
     assert length is not None
     assert section is not None
     assert material is not None
-    assert load is not None
+    assert amount is not None and direction is not None
 
+    load_kind, magnitude = amount
+    load = LoadSpec(
+        type=load_kind,
+        magnitude=magnitude,
+        region="span" if load_kind is LoadType.LINE_LOAD else "tip",
+        direction=direction,
+    )
     width, height = section
     load_case = (
         "cantilever_uniform_line_load"
@@ -441,18 +457,34 @@ def parse_static_plate_model_params(request: str) -> ModelParams:
         msg = "自然语言解析器支持结构静力板分析请求。"
         raise ValueError(msg)
 
-    missing = _missing_plate_fields(request)
+    _ensure_text_scope(request, GeometryType.PLATE)
     dimensions = _extract_plate_dimensions(request)
     material = _extract_material(request)
-    pressure = _extract_pressure(request)
-
-    if missing:
-        msg = f"静力板分析缺少必要参数: {'、'.join(missing)}。"
-        raise ValueError(msg)
+    pressure = _extract_magnitude(request, (LoadType.PRESSURE,))
+    direction = _extract_load_direction(request, GeometryType.PLATE) if pressure else None
+    _require_inputs(
+        "静力板分析",
+        (dimensions is not None, "板长、板宽和板厚"),
+        (
+            dimensions is None
+            or not _has_circular_hole(request)
+            or bool(_dimension_hole_radii(dimensions)),
+            "圆孔直径或半径",
+        ),
+        (
+            dimensions is None
+            or not _has_plate_slot(request)
+            or _is_slotted_plate_dimensions(dimensions),
+            "槽孔长度和宽度",
+        ),
+        (material is not None, "材料"),
+        (_has_simple_support(request), "支承边界"),
+        (pressure is not None, "面载荷"),
+    )
 
     assert dimensions is not None
     assert material is not None
-    assert pressure is not None
+    assert pressure is not None and direction is not None
 
     length = dimensions["length"]
     width = dimensions["width"]
@@ -468,9 +500,9 @@ def parse_static_plate_model_params(request: str) -> ModelParams:
         loads=[
             LoadSpec(
                 type=LoadType.PRESSURE,
-                magnitude=pressure,
+                magnitude=pressure[1],
                 region="top_surface",
-                direction=_extract_plate_direction(request),
+                direction=direction,
             )
         ],
         bcs=[
@@ -518,19 +550,26 @@ def parse_static_solid_model_params(request: str) -> ModelParams:
         msg = "自然语言解析器支持结构静力实体块分析请求。"
         raise ValueError(msg)
 
-    missing = _missing_solid_fields(request)
+    _ensure_text_scope(request, GeometryType.SOLID)
     dimensions = _extract_solid_dimensions(request)
     material = _extract_material(request)
-    load = _extract_solid_load(request)
-
-    if missing:
-        msg = f"静力实体分析缺少必要参数: {'、'.join(missing)}。"
-        raise ValueError(msg)
+    amount = _extract_magnitude(request, (LoadType.PRESSURE, LoadType.FORCE))
+    direction = _extract_load_direction(request, GeometryType.SOLID) if amount else None
+    _require_inputs(
+        "静力实体分析",
+        (dimensions is not None, "实体长、宽和高"),
+        (material is not None, "材料"),
+        (_has_fixed_root(request), "固定边界"),
+        (amount is not None, "端面载荷"),
+        (amount is None or direction is not None, "端面载荷方向"),
+    )
 
     assert dimensions is not None
     assert material is not None
-    assert load is not None
+    assert amount is not None and direction is not None
 
+    load_kind, magnitude = amount
+    load = LoadSpec(type=load_kind, magnitude=magnitude, region="end_face", direction=direction)
     length = dimensions["length"]
     width = dimensions["width"]
     height = dimensions["height"]
@@ -601,157 +640,152 @@ def _split_request_clauses(request: str) -> tuple[str, ...]:
     )
 
 
-def _missing_beam_fields(request: str) -> list[str]:
-    missing: list[str] = []
-    if _extract_named_length(request, ("梁长", "长度", "长", "length", "l")) is None:
-        missing.append("梁长")
-    if _extract_rectangular_section(request) is None:
-        missing.append("矩形截面尺寸")
-    if _extract_material(request) is None:
-        missing.append("材料")
-    if not _has_fixed_root(request):
-        missing.append("固支边界")
-    load = _extract_load(request)
-    if load is None:
-        missing.append("载荷")
-    elif not _has_beam_load_direction(request):
-        missing.append("载荷方向")
-    return missing
-
-
-def _missing_plate_fields(request: str) -> list[str]:
-    missing: list[str] = []
-    dimensions = _extract_plate_dimensions(request)
-    if dimensions is None:
-        missing.append("板长、板宽和板厚")
-    if (
-        _has_circular_hole(request)
-        and dimensions is not None
-        and not _is_perforated_plate_dimensions(dimensions)
-    ):
-        missing.append("圆孔直径或半径")
-    if (
-        _has_plate_slot(request)
-        and dimensions is not None
-        and not _is_slotted_plate_dimensions(dimensions)
-    ):
-        missing.append("槽孔长度和宽度")
-    if _extract_material(request) is None:
-        missing.append("材料")
-    if not _has_simple_support(request):
-        missing.append("支承边界")
-    if _extract_pressure(request) is None:
-        missing.append("面载荷")
-    return missing
-
-
-def _missing_solid_fields(request: str) -> list[str]:
-    missing: list[str] = []
-    if _extract_solid_dimensions(request) is None:
-        missing.append("实体长、宽和高")
-    if _extract_material(request) is None:
-        missing.append("材料")
-    if not _has_fixed_root(request):
-        missing.append("固定边界")
-    load = _extract_solid_load(request)
-    if load is None:
-        missing.append("端面载荷")
-    elif not _has_solid_load_direction(request):
-        missing.append("端面载荷方向")
-    return missing
+def _require_inputs(title: str, *requirements: tuple[bool, str]) -> None:
+    missing = [field for present, field in requirements if not present]
+    if missing:
+        raise RequestInputError.missing(title, missing)
 
 
 def _normalized(text: str) -> str:
     return text.strip().lower().replace("×", "x").replace("，", ",")
 
 
-def _extract_named_length(text: str, names: tuple[str, ...]) -> Optional[float]:
-    name_pattern = "|".join(re.escape(name) for name in names)
-    pattern = re.compile(
-        rf"(?:{name_pattern})\s*(?:为|是|=|:|：)?\s*({_NUMBER})\s*({_LENGTH_UNITS})",
-        re.IGNORECASE,
-    )
-    match = pattern.search(text)
-    if match is None:
+def _number(value: str) -> float:
+    return float(value.replace(",", ""))
+
+
+def _consistent_value(field: str, values: Iterable[float | None]) -> float | None:
+    # 同一尺寸可用不同单位重述；归一后不一致时由用户决定取值。
+    resolved = None
+    for value in values:
+        if value is None:
+            continue
+        if resolved is not None and not math.isclose(resolved, value, rel_tol=1e-12):
+            raise RequestInputError("ambiguous_request", f"{field}存在冲突的数值。")
+        resolved = value
+    return resolved
+
+
+def _unit_after(text: str, units: str, field: str, *, optional: bool = False) -> str | None:
+    match = re.match(rf"\s*({units}){_UNIT_END}", text, re.IGNORECASE)
+    if match is not None:
+        return match.group(1)
+    suffix = text.lstrip()
+    if optional and (
+        not re.match(rf"[a-zA-Z0-9²³^/%·µμ]|{_OTHER_LENGTH_UNITS}|英里|每", suffix)
+        or (suffix != text and _DEFAULT_UNIT_FOLLOWERS.match(suffix))
+    ):
         return None
-    return _length_to_mm(float(match.group(1)), match.group(2))
+    raise RequestInputError("invalid_required_inputs", f"{field}的单位无效或缺失。")
+
+
+def _extract_named_length(text: str, names: tuple[str, ...]) -> Optional[float]:
+    aliases = []
+    for name in names:
+        prefix = r"(?<![a-z0-9_])" if name.isascii() else ""
+        if name in {"长", "长度", "宽", "宽度", "高", "高度", "厚", "厚度"}:
+            prefix = r"(?<!孔)(?<!槽)"
+        aliases.append(prefix + re.escape(name))
+    pattern = re.compile(rf"(?:{'|'.join(aliases)}){_ASSIGN}{_NUMBER_TOKEN}", re.IGNORECASE)
+    values = (
+        _length_to_mm(
+            _number(match.group(1)),
+            _unit_after(text[match.end() :], _LENGTH_UNITS, names[0]) or "mm",
+        )
+        for match in pattern.finditer(text)
+    )
+    return _consistent_value(names[0], values)
+
+
+def _compact_values(text: str, match: re.Match[str], fields: tuple[str, ...]) -> tuple[float, ...]:
+    amounts = [_number(match.group(2 * index + 1)) for index in range(len(fields))]
+    units = [match.group(2 * index + 2) for index in range(len(fields) - 1)]
+    units.append(_unit_after(text[match.end() :], _LENGTH_UNITS, fields[-1], optional=True))
+    factors = []
+    for field, unit in zip(fields, units, strict=True):
+        try:
+            factors.append(_length_to_mm(1.0, unit) if unit else None)
+        except ValueError as exc:
+            raise RequestInputError("invalid_required_inputs", f"{field}的单位无效。") from exc
+    present = {factor for factor in factors if factor is not None}
+    if len(present) > 1 and None in factors:
+        raise RequestInputError(
+            "ambiguous_request", f"{'、'.join(fields)}使用不同单位时须逐项标明单位。"
+        )
+    default = next(iter(present), 1.0)
+    return tuple(
+        amount * (factor or default) for amount, factor in zip(amounts, factors, strict=True)
+    )
+
+
+def _compact_dimensions(
+    text: str, keywords: str, fields: tuple[str, ...], *, allow_prefix: bool = False
+) -> list[tuple[float, ...]]:
+    body = _DIMENSION_PART * (len(fields) - 1) + _NUMBER_TOKEN
+    # 成组尺寸绑定相邻的几何名称，避免把孔和槽的局部尺寸归到板或实体。
+    suffix_pattern = re.compile(
+        rf"(?:{keywords})[^0-9+.,，、;；。\n-]{{0,20}}?{body}", re.IGNORECASE
+    )
+    matches = [*suffix_pattern.finditer(text)]
+    if allow_prefix:
+        next_geometry = rf"(?=\s*(?:(?:{_COMPACT_UNIT})\s*)?(?:的\s*|de\s+)?(?:{keywords}))"
+        matches.extend(re.finditer(body + next_geometry, text, re.IGNORECASE))
+    return [_compact_values(text, match, fields) for match in matches]
+
+
+def _resolve_dimensions(
+    text: str,
+    named_fields: tuple[tuple[str, ...], ...],
+    compact: Iterable[tuple[float, ...]],
+) -> tuple[float, ...] | None:
+    grouped = list(compact)
+    values = [
+        _consistent_value(
+            names[0], (_extract_named_length(text, names), *(group[index] for group in grouped))
+        )
+        for index, names in enumerate(named_fields)
+    ]
+    if any(value is None for value in values):
+        return None
+    return tuple(value for value in values if value is not None)
 
 
 def _extract_rectangular_section(text: str) -> Optional[tuple[float, float]]:
-    section_pattern = re.compile(
-        rf"(?:截面(?:尺寸)?|section)\s*(?:为|是|=|:|：)?\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*{_DIMENSION_SEPARATOR}\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?",
-        re.IGNORECASE,
-    )
-    section_match = section_pattern.search(text)
-    if section_match is not None:
-        width_unit = section_match.group(2) or section_match.group(4) or "mm"
-        height_unit = section_match.group(4) or section_match.group(2) or "mm"
-        width = _length_to_mm(float(section_match.group(1)), width_unit)
-        height = _length_to_mm(float(section_match.group(3)), height_unit)
-        return (width, height)
-
-    width_value = _extract_named_length(
+    dimensions = _resolve_dimensions(
         text,
-        ("截面宽度", "截面宽", "宽度", "宽", "section width", "width", "w"),
+        (
+            ("截面宽度", "截面宽", "宽度", "宽", "section width", "width", "w"),
+            ("截面高度", "截面高", "高度", "高", "section height", "height", "h"),
+        ),
+        _compact_dimensions(text, r"截面(?:尺寸)?|section", ("截面宽度", "截面高度")),
     )
-    height_value = _extract_named_length(
-        text,
-        ("截面高度", "截面高", "高度", "高", "section height", "height", "h"),
-    )
-    if width_value is None or height_value is None:
+    if dimensions is None:
         return None
-    return (width_value, height_value)
+    width, height = dimensions
+    return width, height
 
 
 def _extract_plate_dimensions(text: str) -> Optional[dict[str, float]]:
-    compact_pattern = re.compile(
-        rf"(?:{_PLATE_KEYWORDS})[^0-9]{{0,20}}"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*{_DIMENSION_SEPARATOR}\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*{_DIMENSION_SEPARATOR}\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?",
-        re.IGNORECASE,
+    # “槽孔长…、宽…”的第二项沿用槽孔范围，不是板宽。
+    plate_text = _SLOT_NAMED_PAIR.sub(" ", text)
+    plate_text = re.sub(
+        r"\b(slot|obround)\s+(length|width)\b", r"\1_\2", plate_text, flags=re.IGNORECASE
     )
-    match = compact_pattern.search(text)
-    if match is not None:
-        length, width, thickness = _extract_dimension_triplet(match)
-        return _with_plate_features(
-            text,
-            {
-                "length": length,
-                "width": width,
-                "thickness": thickness,
-            },
-        )
-
-    trailing_compact_pattern = re.compile(
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*{_DIMENSION_SEPARATOR}\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*{_DIMENSION_SEPARATOR}\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*(?:的|de)?\s*(?:{_PLATE_KEYWORDS})",
-        re.IGNORECASE,
+    dimensions = _resolve_dimensions(
+        plate_text,
+        (
+            ("板长", "长度", "长", "length", "l"),
+            ("板宽", "宽度", "宽", "width", "b"),
+            ("板厚", "厚度", "厚", "thickness", "t"),
+        ),
+        _compact_dimensions(
+            plate_text, _PLATE_KEYWORDS, ("板长", "板宽", "板厚"), allow_prefix=True
+        ),
     )
-    match = trailing_compact_pattern.search(text)
-    if match is not None:
-        length, width, thickness = _extract_dimension_triplet(match)
-        return _with_plate_features(
-            text,
-            {
-                "length": length,
-                "width": width,
-                "thickness": thickness,
-            },
-        )
-
-    named_length = _extract_named_length(text, ("板长", "长度", "长", "length", "l"))
-    named_width = _extract_named_length(text, ("板宽", "宽度", "宽", "width", "b"))
-    named_thickness = _extract_named_length(text, ("板厚", "厚度", "厚", "thickness", "t"))
-    if named_length is None or named_width is None or named_thickness is None:
+    if dimensions is None:
         return None
-    return _with_plate_features(
-        text,
-        {"length": named_length, "width": named_width, "thickness": named_thickness},
-    )
+    values = dict(zip(("length", "width", "thickness"), dimensions, strict=True))
+    return _with_plate_features(text, values)
 
 
 def _with_plate_features(text: str, dimensions: dict[str, float]) -> dict[str, float]:
@@ -791,10 +825,14 @@ def _with_plate_features(text: str, dimensions: dict[str, float]) -> dict[str, f
 
 
 def _has_circular_hole(text: str) -> bool:
+    has_slot = _has_plate_slot(text)
+    text = re.sub(_SLOT_KEYWORDS, " ", text, flags=re.IGNORECASE)
     normalized = _normalized(text)
-    return any(
-        keyword in text for keyword in ("圆孔", "开孔", "孔径", "孔半径", "中心孔", "带孔", "多孔")
-    ) or any(keyword in normalized for keyword in ("hole", "perforated", "circular opening"))
+    return (
+        any(keyword in text for keyword in ("圆孔", "孔径", "孔半径", "中心孔", "带孔", "多孔"))
+        or any(keyword in normalized for keyword in ("hole", "perforated", "circular opening"))
+        or ("开孔" in text and not has_slot)
+    )
 
 
 def _has_plate_slot(text: str) -> bool:
@@ -845,32 +883,24 @@ def _extract_indexed_holes(text: str) -> tuple[tuple[float, float, float], ...]:
 
 
 def _extract_hole_radius(text: str) -> Optional[float]:
-    diameter_pattern = re.compile(
-        rf"(?:孔径|孔直径|圆孔直径|hole\s*diameter|diameter)\s*(?:为|是|=|:|：)?\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})",
-        re.IGNORECASE,
+    diameter = _extract_named_length(
+        text, ("孔径", "孔直径", "圆孔直径", "hole diameter", "diameter")
     )
-    match = diameter_pattern.search(text)
-    if match is not None:
-        return _length_to_mm(float(match.group(1)), match.group(2)) / 2.0
-
-    radius_pattern = re.compile(
-        rf"(?:孔半径|圆孔半径|hole\s*radius|radius)\s*(?:为|是|=|:|：)?\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})",
-        re.IGNORECASE,
-    )
-    match = radius_pattern.search(text)
-    if match is not None:
-        return _length_to_mm(float(match.group(1)), match.group(2))
-    return None
+    radius = _extract_named_length(text, ("孔半径", "圆孔半径", "hole radius", "radius"))
+    return _consistent_value("圆孔半径", (radius, diameter / 2.0 if diameter is not None else None))
 
 
 def _extract_hole_center(text: str, length: float, width: float) -> tuple[float, float]:
     x_value = _extract_named_length(text, ("孔中心x", "孔心x", "hole center x", "hole_center_x"))
     y_value = _extract_named_length(text, ("孔中心y", "孔心y", "hole center y", "hole_center_y"))
-    if x_value is not None and y_value is not None:
-        return (x_value, y_value)
-    return (length / 2.0, width / 2.0)
+    return _resolve_center(
+        "孔心",
+        x_value,
+        y_value,
+        length,
+        width,
+        explicit=bool(re.search(r"偏心|\boff[- ]cent(?:er|re)\b", text, re.IGNORECASE)),
+    )
 
 
 def _extract_plate_slot(
@@ -915,53 +945,18 @@ def _extract_plate_slot(
             "obround width",
         ),
     )
-    if slot_length is None or slot_width is None:
-        compact = _extract_compact_slot_size(text)
-        if compact is not None:
-            slot_length = slot_length if slot_length is not None else compact[0]
-            slot_width = slot_width if slot_width is not None else compact[1]
+    compact = _compact_dimensions(text, _SLOT_KEYWORDS, ("槽孔长度", "槽孔宽度"))
+    compact.extend(
+        _compact_values(text, match, ("槽孔长度", "槽孔宽度"))
+        for match in _SLOT_NAMED_PAIR.finditer(text)
+    )
+    slot_length = _consistent_value("槽孔长度", (slot_length, *(pair[0] for pair in compact)))
+    slot_width = _consistent_value("槽孔宽度", (slot_width, *(pair[1] for pair in compact)))
     if slot_length is None or slot_width is None:
         return None
 
     center_x, center_y = _extract_slot_center(text, length, width)
     return (slot_length, slot_width, center_x, center_y)
-
-
-def _extract_compact_slot_size(text: str) -> Optional[tuple[float, float]]:
-    named_pair_pattern = re.compile(
-        rf"(?:槽孔|长圆孔|长圆槽孔|腰型孔|slot|slotted\s+hole|obround)[^0-9]{{0,30}}"
-        rf"(?:长|长度|槽长|槽孔长|槽孔长度|长圆孔长|长圆孔长度|长圆槽孔长|长圆槽孔长度|"
-        rf"slot\s+length|slot_length|obround\s+length)\s*(?:为|是|=|:|：)?\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?[^0-9]{{0,20}}"
-        rf"(?:宽|宽度|槽宽|槽孔宽|槽孔宽度|长圆孔宽|长圆孔宽度|长圆槽孔宽|长圆槽孔宽度|"
-        rf"slot\s+width|slot_width|obround\s+width)\s*(?:为|是|=|:|：)?\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?",
-        re.IGNORECASE,
-    )
-    match = named_pair_pattern.search(text)
-    if match is not None:
-        length_unit = match.group(2) or match.group(4) or "mm"
-        width_unit = match.group(4) or match.group(2) or "mm"
-        return (
-            _length_to_mm(float(match.group(1)), length_unit),
-            _length_to_mm(float(match.group(3)), width_unit),
-        )
-
-    pattern = re.compile(
-        rf"(?:槽孔|长圆孔|长圆槽孔|腰型孔|slot|slotted\s+hole|obround)[^0-9]{{0,20}}"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*{_DIMENSION_SEPARATOR}\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?",
-        re.IGNORECASE,
-    )
-    match = pattern.search(text)
-    if match is None:
-        return None
-    length_unit = match.group(2) or match.group(4) or "mm"
-    width_unit = match.group(4) or match.group(2) or "mm"
-    return (
-        _length_to_mm(float(match.group(1)), length_unit),
-        _length_to_mm(float(match.group(3)), width_unit),
-    )
 
 
 def _extract_slot_center(text: str, length: float, width: float) -> tuple[float, float]:
@@ -987,9 +982,23 @@ def _extract_slot_center(text: str, length: float, width: float) -> tuple[float,
             "slot_center_y",
         ),
     )
-    if x_value is not None and y_value is not None:
-        return (x_value, y_value)
-    return (length / 2.0, width / 2.0)
+    return _resolve_center("槽孔中心", x_value, y_value, length, width)
+
+
+def _resolve_center(
+    field: str,
+    x: float | None,
+    y: float | None,
+    length: float,
+    width: float,
+    *,
+    explicit: bool = False,
+) -> tuple[float, float]:
+    if x is None and y is None and not explicit:
+        return length / 2.0, width / 2.0
+    _require_inputs(field, (x is not None, field + " X"), (y is not None, field + " Y"))
+    assert x is not None and y is not None
+    return x, y
 
 
 def _is_perforated_plate_dimensions(dimensions: dict[str, float]) -> bool:
@@ -1031,60 +1040,27 @@ def _dimension_hole_radii(dimensions: dict[str, float]) -> tuple[float, ...]:
 
 
 def _extract_solid_dimensions(text: str) -> Optional[dict[str, float]]:
-    compact_pattern = re.compile(
-        rf"(?:{_SOLID_KEYWORDS})[^0-9]{{0,20}}"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*{_DIMENSION_SEPARATOR}\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*{_DIMENSION_SEPARATOR}\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?",
-        re.IGNORECASE,
+    dimensions = _resolve_dimensions(
+        text,
+        (
+            ("实体长", "块体长", "长度", "长", "length", "l"),
+            ("实体宽", "块体宽", "宽度", "宽", "width", "b"),
+            ("实体高", "块体高", "高度", "高", "height", "h"),
+        ),
+        _compact_dimensions(
+            text, _SOLID_KEYWORDS, ("实体长", "实体宽", "实体高"), allow_prefix=True
+        ),
     )
-    match = compact_pattern.search(text)
-    if match is not None:
-        length, width, height = _extract_dimension_triplet(match)
-        return {
-            "length": length,
-            "width": width,
-            "height": height,
-        }
-
-    trailing_compact_pattern = re.compile(
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*{_DIMENSION_SEPARATOR}\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*{_DIMENSION_SEPARATOR}\s*"
-        rf"({_NUMBER})\s*({_LENGTH_UNITS})?\s*(?:的|de)?\s*(?:{_SOLID_KEYWORDS})",
-        re.IGNORECASE,
-    )
-    match = trailing_compact_pattern.search(text)
-    if match is not None:
-        length, width, height = _extract_dimension_triplet(match)
-        return {
-            "length": length,
-            "width": width,
-            "height": height,
-        }
-
-    named_length = _extract_named_length(text, ("实体长", "块体长", "长度", "长", "length", "l"))
-    named_width = _extract_named_length(text, ("实体宽", "块体宽", "宽度", "宽", "width", "b"))
-    named_height = _extract_named_length(text, ("实体高", "块体高", "高度", "高", "height", "h"))
-    if named_length is None or named_width is None or named_height is None:
-        return None
-    return {"length": named_length, "width": named_width, "height": named_height}
-
-
-def _extract_dimension_triplet(match: re.Match[str]) -> tuple[float, float, float]:
-    first_unit = match.group(2) or match.group(4) or match.group(6) or "mm"
-    second_unit = match.group(4) or match.group(2) or match.group(6) or "mm"
-    third_unit = match.group(6) or match.group(2) or match.group(4) or "mm"
-    return (
-        _length_to_mm(float(match.group(1)), first_unit),
-        _length_to_mm(float(match.group(3)), second_unit),
-        _length_to_mm(float(match.group(5)), third_unit),
-    )
+    return dict(zip(("length", "width", "height"), dimensions, strict=True)) if dimensions else None
 
 
 def _extract_material(text: str) -> Optional[MaterialSpec]:
     elastic_modulus = _extract_elastic_modulus(text)
     poisson_ratio = _extract_poisson_ratio(text)
-    material = None if _has_unsupported_material_phrase(text) else match_builtin_material(text)
+    try:
+        material = None if _has_unsupported_material_phrase(text) else match_builtin_material(text)
+    except AmbiguousMaterialError as exc:
+        raise RequestInputError("ambiguous_request", str(exc)) from exc
 
     if elastic_modulus is None and poisson_ratio is None:
         return material
@@ -1132,31 +1108,55 @@ def _has_unsupported_material_phrase(text: str) -> bool:
 
 
 def _extract_elastic_modulus(text: str) -> Optional[float]:
-    pattern = re.compile(
-        rf"(?:弹性模量|杨氏模量|young'?s modulus|\bE\b)\s*(?:为|是|=|:|：)?\s*"
-        rf"({_NUMBER})\s*(gpa|mpa|n\s*/\s*mm(?:\^?2|²)|n\s*/\s*平方毫米|吉帕|兆帕)?",
-        re.IGNORECASE,
-    )
-    match = pattern.search(text)
-    if match is None:
-        return None
-    value = float(match.group(1))
-    unit = match.group(2) or "mpa"
-    normalized = unit.lower().replace(" ", "")
-    if normalized in {"gpa", "吉帕"}:
-        return value * 1000.0
-    return value
+    values = []
+    for match in _MODULUS_LITERAL.finditer(text):
+        unit = _unit_after(text[match.end() :], _MODULUS_UNITS, "弹性模量", optional=True) or "mpa"
+        factor = 1000.0 if unit.lower() in {"gpa", "吉帕"} else 1.0
+        values.append(_number(match.group(1)) * factor)
+    return _consistent_value("弹性模量", values)
 
 
 def _extract_poisson_ratio(text: str) -> Optional[float]:
     pattern = re.compile(
-        rf"(?:泊松比|poisson'?s ratio|nu|ν)\s*(?:为|是|=|:|：)?\s*({_NUMBER})",
-        re.IGNORECASE,
+        rf"(?:泊松比|poisson'?s ratio|\bnu\b|ν){_ASSIGN}{_NUMBER_TOKEN}", re.IGNORECASE
     )
-    match = pattern.search(text)
-    if match is None:
-        return None
-    return float(match.group(1))
+    values = []
+    for match in pattern.finditer(text):
+        _unit_after(text[match.end() :], r"(?!)", "泊松比", optional=True)
+        values.append(_number(match.group(1)))
+    return _consistent_value("泊松比", values)
+
+
+def _ensure_text_scope(text: str, geometry: GeometryType) -> None:
+    # 标准静力模板只表达指定的分析和支承；不能把明确不同的条件映射成模板条件。
+    if re.search(
+        r"非线性|弹塑性|大变形|屈曲|模态|动力学|瞬态|接触分析|热结构|"
+        r"\b(?:non[- ]?linear|elastoplastic|buckling|modal|transient|"
+        r"contact analysis|dynamic analysis)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        raise RequestInputError("invalid_required_inputs", "分析类型超出线弹性静力模型范围。")
+
+    if geometry is GeometryType.PLATE:
+        if re.search(
+            r"(?:单|一|两|二|三)(?:条)?边\s*(?:均|都)?简支|四边固支|"
+            r"\b(?:one|two|three) edges? (?:are )?simply supported\b|"
+            r"\b(?:fully clamped|clamped on all edges)\b",
+            text,
+            re.IGNORECASE,
+        ):
+            raise RequestInputError("invalid_required_inputs", "支承边界须为外边界四边简支。")
+        return
+
+    if re.search(
+        r"(?:两端|双端|两端面|两侧端面|左右端)\s*(?:均|都|分别)?\s*(?:固支|固定|夹持)|"
+        r"\b(?:both|two) ends (?:are )?(?:fixed|clamped|encastre)\b|"
+        r"\b(?:fixed|clamped|encastre) at (?:both|two) ends\b",
+        text,
+        re.IGNORECASE,
+    ):
+        raise RequestInputError("invalid_required_inputs", "固定边界须位于单个端部。")
 
 
 def _has_fixed_root(text: str) -> bool:
@@ -1173,180 +1173,77 @@ def _has_simple_support(text: str) -> bool:
     )
 
 
-def _has_beam_load_direction(text: str) -> bool:
-    normalized = _normalized(text)
-    return any(
-        keyword in text
-        for keyword in (
-            "向上",
-            "向下",
-            "y正向",
-            "y负向",
-            "正y",
-            "负y",
-            "x向",
-            "x 方向",
-            "x方向",
-            "z向",
-            "z 方向",
-            "z方向",
-        )
-    ) or any(
-        keyword in normalized
-        for keyword in (
-            "upward",
-            "downward",
-            "positive y",
-            "negative y",
-            "positive x",
-            "negative x",
-            "positive z",
-            "negative z",
-        )
+def _extract_load_direction(text: str, geometry: GeometryType) -> tuple[float, float, float] | None:
+    axis = {GeometryType.BEAM: "y", GeometryType.PLATE: "z", GeometryType.SOLID: "x"}[geometry]
+    directions: set[tuple[str, int]] = set()
+    for component in "xyz":
+        for sign, chinese, english in ((1, "正", "positive"), (-1, "负", "negative")):
+            if re.search(
+                rf"{chinese}\s*{component}|{component}\s*{chinese}向|\b{english}\s+{component}\b",
+                text,
+                re.IGNORECASE,
+            ):
+                directions.add((component, sign))
+    if geometry is GeometryType.SOLID:
+        words = (r"受拉|拉伸|向右|\btension\b", r"受压|压缩|向左|\bcompression\b")
+    else:
+        words = (r"向上|\bupward\b", r"向下|\bdownward\b")
+    for sign, pattern in zip((1, -1), words, strict=True):
+        if re.search(pattern, text, re.IGNORECASE):
+            directions.add((axis, sign))
+    if len(directions) > 1:
+        raise RequestInputError("ambiguous_request", "载荷方向存在冲突。")
+    if not directions:
+        # 单位压力按板上表面法向施加；梁与实体需要明确载荷方向。
+        return (0.0, 0.0, -1.0) if geometry is GeometryType.PLATE else None
+    component, sign = directions.pop()
+    if component != axis:
+        raise RequestInputError("invalid_required_inputs", f"载荷方向须沿全局 {axis.upper()} 轴。")
+    return (
+        float(sign) if axis == "x" else 0.0,
+        float(sign) if axis == "y" else 0.0,
+        float(sign) if axis == "z" else 0.0,
     )
 
 
-def _has_solid_load_direction(text: str) -> bool:
-    normalized = _normalized(text)
-    return any(
-        keyword in text
-        for keyword in (
-            "受压",
-            "压缩",
-            "受拉",
-            "拉伸",
-            "向左",
-            "向右",
-            "负x",
-            "正x",
-            "x负向",
-            "x正向",
-            "x向",
-            "x 方向",
-            "x方向",
-        )
-    ) or any(
-        keyword in normalized
-        for keyword in (
-            "negative x",
-            "positive x",
-            "compression",
-            "tension",
-        )
-    )
-
-
-def _extract_load(text: str) -> Optional[LoadSpec]:
-    direction = _extract_direction(text)
-    line_load = _extract_line_load(text)
-    if line_load is not None:
-        return LoadSpec(
-            type=LoadType.LINE_LOAD,
-            magnitude=line_load,
-            region="span",
-            direction=direction,
-        )
-
-    point_force = _extract_point_force(text)
-    if point_force is None:
-        return None
-    return LoadSpec(type=LoadType.FORCE, magnitude=point_force, region="tip", direction=direction)
-
-
-def _extract_solid_load(text: str) -> Optional[LoadSpec]:
-    direction = _extract_axial_direction(text)
-    pressure = _extract_pressure(text)
-    if pressure is not None:
-        return LoadSpec(
-            type=LoadType.PRESSURE,
-            magnitude=pressure,
-            region="end_face",
-            direction=direction,
-        )
-
-    point_force = _extract_point_force(text)
-    if point_force is None:
-        return None
-    return LoadSpec(
-        type=LoadType.FORCE,
-        magnitude=point_force,
-        region="end_face",
-        direction=direction,
-    )
-
-
-def _extract_direction(text: str) -> tuple[float, float, float]:
-    normalized = _normalized(text)
-    if "x向" in text or "x 方向" in text or "x方向" in text:
-        return _extract_axial_direction(text)
-    if "向上" in text or "y正向" in text or "正y" in text or "upward" in normalized:
-        return (0.0, 1.0, 0.0)
-    if "向下" in text or "y负向" in text or "负y" in text or "downward" in normalized:
-        return (0.0, -1.0, 0.0)
-    if "z向" in text or "z 方向" in text or "z方向" in text:
-        return (0.0, 0.0, -1.0)
-    return (0.0, -1.0, 0.0)
-
-
-def _extract_plate_direction(text: str) -> tuple[float, float, float]:
-    normalized = _normalized(text)
-    if any(keyword in text for keyword in ("z正向", "正z", "向上")):
-        return (0.0, 0.0, 1.0)
-    if any(keyword in normalized for keyword in ("positive z", "upward")):
-        return (0.0, 0.0, 1.0)
-    if any(keyword in text for keyword in ("z负向", "负z", "向下")):
-        return (0.0, 0.0, -1.0)
-    if any(keyword in normalized for keyword in ("negative z", "downward")):
-        return (0.0, 0.0, -1.0)
-    return (0.0, 0.0, -1.0)
-
-
-def _extract_axial_direction(text: str) -> tuple[float, float, float]:
-    normalized = _normalized(text)
-    if any(keyword in text for keyword in ("受压", "压缩", "向左", "负x", "x负向")):
-        return (-1.0, 0.0, 0.0)
-    if any(keyword in text for keyword in ("受拉", "拉伸", "向右", "正x", "x正向")):
-        return (1.0, 0.0, 0.0)
-    if "negative x" in normalized:
-        return (-1.0, 0.0, 0.0)
-    if "positive x" in normalized or "tension" in normalized:
-        return (1.0, 0.0, 0.0)
-    if "compression" in normalized:
-        return (-1.0, 0.0, 0.0)
-    return (1.0, 0.0, 0.0)
-
-
-def _extract_line_load(text: str) -> Optional[float]:
-    pattern = re.compile(
-        rf"({_NUMBER})\s*({_FORCE_UNITS})\s*/\s*({_LENGTH_UNITS})(?![mM]|\s*(?:\^?2|²|平方))",
-        re.IGNORECASE,
-    )
-    match = pattern.search(text)
-    if match is None:
-        return None
-    force_n = abs(_force_to_n(float(match.group(1)), match.group(2)))
-    length_mm = _length_to_mm(1.0, match.group(3))
-    return force_n / length_mm
-
-
-def _extract_point_force(text: str) -> Optional[float]:
-    pattern = re.compile(rf"({_NUMBER})\s*({_FORCE_UNITS})(?!\s*/)", re.IGNORECASE)
-    match = pattern.search(text)
-    if match is None:
-        return None
-    return abs(_force_to_n(float(match.group(1)), match.group(2)))
-
-
-def _extract_pressure(text: str) -> Optional[float]:
-    pattern = re.compile(rf"({_NUMBER})\s*({_PRESSURE_UNITS})", re.IGNORECASE)
-    for match in pattern.finditer(text):
-        prefix = text[max(0, match.start() - 12) : match.start()].lower()
-        if any(keyword in prefix for keyword in ("弹性模量", "杨氏模量", "young")):
+def _extract_magnitude(text: str, allowed: tuple[LoadType, ...]) -> tuple[LoadType, float] | None:
+    # E 的量纲与面压力相同；只排除弹性模量字段实际占用的数值。
+    modulus_ends = {match.end() for match in _MODULUS_LITERAL.finditer(text)}
+    quantities: dict[LoadType, list[float]] = {}
+    for prefix in _LOAD_PREFIX.finditer(text):
+        if prefix.end(1) in modulus_ends:
             continue
-        if re.search(r"\bE\s*(?:=|:|：)?\s*$", prefix, flags=re.IGNORECASE):
-            continue
-        return abs(_pressure_to_mpa(float(match.group(1)), match.group(2)))
-    return None
+        unit = _LOAD_UNIT.match(text, prefix.start("unit"))
+        value = abs(_number(prefix.group(1)))
+        if unit is None:
+            # 有空格的单字母前缀可能是后续单词，如 “1 new” 中的 n。
+            if (
+                prefix.group("space")
+                and prefix.group("unit").lower() == "n"
+                and re.match(r"[a-z]", text[prefix.end() :], re.IGNORECASE)
+            ):
+                continue
+            raise RequestInputError("invalid_required_inputs", "载荷单位无效或不受支持。")
+        if pressure := unit.group("pressure"):
+            kind = LoadType.PRESSURE
+            value = _pressure_to_mpa(value, pressure)
+        else:
+            value = _force_to_n(value, unit.group("force"))
+            length = unit.group("length")
+            kind = LoadType.LINE_LOAD if length else LoadType.FORCE
+            if length:
+                value /= _length_to_mm(1.0, length)
+        quantities.setdefault(kind, []).append(value)
+    if not quantities:
+        return None
+    if len(quantities) != 1:
+        raise RequestInputError("ambiguous_request", "载荷存在多个类型；标准模型需要单一载荷。")
+    kind, magnitudes = next(iter(quantities.items()))
+    if kind not in allowed:
+        raise RequestInputError("invalid_required_inputs", "载荷类型与标准模型的执行范围不符。")
+    magnitude = _consistent_value("载荷", magnitudes)
+    assert magnitude is not None
+    return kind, magnitude
 
 
 def _length_to_mm(value: float, unit: str) -> float:

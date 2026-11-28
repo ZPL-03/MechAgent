@@ -17,6 +17,7 @@ from mechagent.core.cad import (
     CADArtifact,
     CADConfig,
     CADGeometrySummary,
+    CADSurfacePreview,
     GeometryCandidate,
     GeometryValidation,
     RegionBinding,
@@ -59,6 +60,8 @@ class GeometryAnalysis(BaseModel):
     artifact: CADArtifact | None = None
     validation: GeometryValidation | None = None
     region_bindings: list[RegionBinding] = Field(default_factory=list)
+    surface: CADSurfacePreview | None = None
+    surface_diagnostic: str | None = None
     wall_time: float = Field(default=0.0, ge=0)
     error_message: Optional[str] = None
 
@@ -85,11 +88,12 @@ class GeometryAgent:
         self.config = config
         self.work_dir = work_dir
 
-    def analyze(self, source: Path) -> GeometryAnalysis:
+    def analyze(self, source: Path, *, include_surface: bool = False) -> GeometryAnalysis:
         """导入 CAD 形体并生成几何候选。
 
         Args:
             source: CAD 文件路径。
+            include_surface: 是否请求与摘要对应的曲面预览。
 
         Returns:
             GeometryAnalysis: 成功时含几何候选与摘要，失败时含诊断信息。
@@ -107,7 +111,7 @@ class GeometryAgent:
                 linear_deflection=self.config.cad.linear_deflection,
             ),
         )
-        result = kernel.import_model(source)
+        result = kernel.import_model(source, include_surface=include_surface)
         if not result.success or result.summary is None:
             return GeometryAnalysis(
                 success=False,
@@ -138,6 +142,8 @@ class GeometryAgent:
             artifact=result.artifact,
             validation=result.validation,
             region_bindings=result.region_bindings,
+            surface=result.surface,
+            surface_diagnostic=result.surface_diagnostic,
             wall_time=result.wall_time,
         )
 

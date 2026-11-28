@@ -10,7 +10,9 @@ from types import SimpleNamespace
 from pytest import MonkeyPatch
 from typer.testing import CliRunner
 
+from mechagent import MechAgent
 from mechagent.cli import app
+from mechagent.config import MechAgentConfig
 from mechagent.core.validation import BenchmarkResult
 from mechagent.examples import showcase_example
 
@@ -412,6 +414,45 @@ def test_cli_run_non_json_prints_engineering_summary(
     assert "输出目录" in result.output
 
 
+def test_cli_structured_case_reads_public_example_and_rejects_unknown_solver(
+    tmp_path: Path,
+) -> None:
+    runner = CliRunner()
+    example = Path(__file__).resolve().parents[2] / "docs/assets/axial-solid-multistep.json"
+    result = runner.invoke(app, ["case", "inspect", str(example)])
+    assert result.exit_code == 0, result.output
+    inspected = json.loads(result.output)
+    assert inspected["mesh"] == {
+        "element_type": "C3D8R",
+        "node_count": 1025,
+        "element_count": 640,
+        "quality": {"min_edge_ratio": 1.0, "threshold": 0.3},
+    }
+    assert [step["load_scale"] for step in inspected["steps"]] == [1, 0.5, 0, 0.75]
+
+    submission = json.loads(example.read_text(encoding="utf-8"))
+    candidate = tmp_path / "case.json"
+    candidate.write_text(json.dumps(submission["case"]), encoding="utf-8")
+    bare = runner.invoke(app, ["case", "inspect", str(candidate)])
+    assert bare.exit_code == 0 and json.loads(bare.output) == inspected
+    config = tmp_path / "config.yaml"
+    config.write_text("output: {static_node_frame_limit: 4099}", encoding="utf-8")
+    args = ["case", "inspect", str(example), "--config", str(config)]
+    assert runner.invoke(app, args).exit_code == 2
+    config.write_text("output: {static_node_frame_limit: 4100}", encoding="utf-8")
+    at_limit = runner.invoke(app, args)
+    assert at_limit.exit_code == 0, at_limit.output
+    assert json.loads(at_limit.output)["output_budget"] == {
+        "estimated_frames": 4,
+        "node_frame_limit": 4100,
+        "estimated_node_frames": 4100,
+    }
+    candidate.write_text(json.dumps({**submission, "solver": "unknown"}), encoding="utf-8")
+    blocked = runner.invoke(app, ["case", "run", str(candidate), "--json"])
+    assert blocked.exit_code == 2
+    assert json.loads(blocked.output)["errors"][0]["field"] == "solver"
+
+
 def test_cli_inspect_json_returns_preflight(monkeypatch: MonkeyPatch) -> None:
     class FakeInspection:
         ready = True
@@ -457,51 +498,21 @@ def test_cli_inspect_json_returns_preflight(monkeypatch: MonkeyPatch) -> None:
 def test_cli_inspect_exits_nonzero_when_request_is_not_ready(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    class FakeInspection:
-        ready = False
-
-        def model_dump(self, *, mode: str) -> dict[str, object]:
-            assert mode == "json"
-            return {
-                "success": True,
-                "ready": False,
-                "tasks": [
-                    {
-                        "task_id": "TASK_1",
-                        "capability_id": "structural_static",
-                        "geometry_type": "beam",
-                        "complete": False,
-                        "missing_fields": [
-                            "geometry.dimensions.length",
-                            "geometry.section.width",
-                            "geometry.section.height",
-                        ],
-                    }
-                ],
-                "errors": [],
-            }
-
-    class FakeAgent:
-        def inspect(
-            self,
-            _request: str,
-            use_llm_agents: bool | None = None,
-        ) -> FakeInspection:
-            assert use_llm_agents is None
-            return FakeInspection()
-
-    monkeypatch.setattr("mechagent.cli.MechAgent.from_config", lambda _path: FakeAgent())
+    # 数值齐全的请求仍可能包含错误单位，CLI 状态应与 SDK 的就绪结论一致。
+    monkeypatch.setattr(
+        "mechagent.cli.MechAgent.from_config", lambda _path: MechAgent(MechAgentConfig())
+    )
     runner = CliRunner()
-
-    result = runner.invoke(app, ["inspect", "solve a beam"])
+    result = runner.invoke(
+        app,
+        ["inspect", "梁长1000mm²、截面20mmx40mm、材料钢，一端固支，端部向下1000N"],
+    )
 
     assert result.exit_code == 1
     assert "请求预检" in result.output
-    assert "需补充" in result.output
-    assert "补参建议" in result.output
-    assert "geometry.dimensions.length" in result.output
-    assert "geometry.section.width" in result.output
-    assert "geometry.section.height" in result.output
+    assert "待修正" in result.output
+    assert "输入诊断" in result.output
+    assert "梁长的单位无效" in result.output
 
 
 def test_cli_config_show_masks_api_key(tmp_path: Path) -> None:

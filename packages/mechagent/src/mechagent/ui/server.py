@@ -10,23 +10,38 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Any, Optional, cast
 from urllib.parse import urlencode
 
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
-from fastapi.encoders import jsonable_encoder
+from fastapi import APIRouter, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from mechagent import MechAgent, __version__
-from mechagent.config import MechAgentConfig, StudioSettings
+from mechagent.config import CADSettings, MechAgentConfig, StudioSettings
 from mechagent.diagnostics import run_environment_diagnostics
-from mechagent.evidence import public_value, verify_manifest, write_manifest
+from mechagent.evidence import public_value, verify_manifest
 from mechagent.examples import example_payloads
+from mechagent.orchestrator.cad_case import (
+    STORED_CASE,
+    CADCaseInput,
+    CADFormat,
+    CADPreview,
+    CADSurfaceInspection,
+    check_cad_confirmation,
+    check_cad_source_bytes,
+    read_cad_source,
+)
 from mechagent.orchestrator.capabilities import all_capabilities
-from mechagent.runtime.artifacts import create_artifact_store
+from mechagent.orchestrator.structured_case import (
+    PreparedStructuredCase,
+    StructuredCaseInput,
+    prepare_structured_case,
+)
+from mechagent.runtime.artifacts import ArtifactTransferError
 from mechagent.runtime.auth import (
     ApiKeyAuthenticator,
     AuthenticationError,
@@ -34,25 +49,31 @@ from mechagent.runtime.auth import (
     Principal,
     ensure_authorized,
 )
+from mechagent.runtime.cad_preview import CADPreviewUnavailable, inspect_upload
 from mechagent.runtime.manager import JobManager
 from mechagent.runtime.rate_limit import RateLimitDecision, SlidingWindowRateLimiter
 from mechagent.runtime.store import (
     TERMINAL,
     IdempotencyError,
+    JobInput,
     JobStore,
     PageCursorError,
     QueueFullError,
     StorageQuotaError,
 )
+from mechagent.ui.cad_upload import BoundedCADRoute, CADBase64, decode_cad_upload
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _STUDIO_VIEW_MODES = {"geometry", "mesh", "result"}
+_PROJECT_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$"
 _HTTP_ERROR_CODES = {
     400: "bad_request",
     401: "authentication_required",
     403: "forbidden",
     404: "not_found",
     409: "conflict",
+    413: "request_too_large",
+    415: "unsupported_media_type",
     422: "validation_error",
     429: "rate_limited",
     500: "internal_error",
@@ -84,19 +105,61 @@ def _api_error_response(
     )
 
 
-class StudioRunRequest(BaseModel):
-    """Studio 单次运行请求。"""
+class StudioProjectScope(BaseModel):
+    """作业和预检使用的组织及项目范围。"""
 
     model_config = ConfigDict(extra="forbid")
-    request: str = Field(default="", max_length=20000, description="自然语言仿真请求。")
-    use_llm_agents: bool = Field(default=False, description="是否启用远端参数补全链路。")
     project_id: str = Field(
         default="default",
         min_length=1,
         max_length=128,
-        pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+        pattern=_PROJECT_ID_PATTERN,
     )
     organization: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class StudioSessionScope(BaseModel):
+    organization: str
+    project_id: str
+    can_submit: bool
+
+
+class StudioSession(BaseModel):
+    auth_required: bool
+    subject: str
+    organization: str
+    roles: list[str]
+    projects: list[str]
+    scope: StudioSessionScope | None
+
+
+class StudioRunRequest(StudioProjectScope):
+    """自然语言仿真请求。"""
+
+    request: str = Field(default="", max_length=20000)
+    use_llm_agents: bool = Field(default=False, description="是否启用远端 LLM 辅助。")
+
+
+class StudioCaseRequest(StudioProjectScope, StructuredCaseInput):
+    """结构化仿真请求及其作业范围。"""
+
+    def submission(self) -> StructuredCaseInput:
+        return StructuredCaseInput(case=self.case, solver=self.solver)
+
+
+class StudioCADPreviewRequest(StudioProjectScope):
+    """读取文件拓扑，不创建作业和存储对象。"""
+
+    format: CADFormat
+    content_base64: CADBase64
+    include_surface: bool = False
+
+
+class StudioCADCaseRequest(StudioProjectScope):
+    """提交同一文件及用户确认的外部面。"""
+
+    case: CADCaseInput
+    content_base64: CADBase64
 
 
 class IdentityCreateRequest(BaseModel):
@@ -157,28 +220,13 @@ def create_studio_app(
         configured_settings.rate_limit_window_seconds,
     )
     manager: JobManager | None = None
+    cad_import_slot = BoundedSemaphore(1)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         nonlocal manager
         settings = configured_settings
-        manager = JobManager(
-            JobStore(
-                settings.database,
-                artifact_store=create_artifact_store(
-                    settings.artifact_backend,
-                    root=settings.artifact_root or settings.database.parent / "objects",
-                    bucket=settings.artifact_s3_bucket,
-                    prefix=settings.artifact_s3_prefix,
-                    endpoint_url=settings.artifact_s3_endpoint_url,
-                    region_name=settings.artifact_s3_region,
-                ),
-                max_active_jobs_per_project=settings.max_active_jobs_per_project,
-                max_result_bytes=settings.max_result_bytes,
-                max_storage_bytes=settings.max_storage_bytes,
-            ),
-            settings,
-        )
+        manager = JobManager(JobStore.from_settings(settings), settings)
         manager.start()
         try:
             yield
@@ -208,7 +256,8 @@ def create_studio_app(
     ) -> JSONResponse:
         return _api_error_response(
             422,
-            jsonable_encoder(exc.errors()),
+            # 校验响应保留字段位置和原因，避免回显用户提交的原始值。
+            [{key: error[key] for key in ("loc", "msg", "type")} for error in exc.errors()],
             code="validation_error",
         )
 
@@ -237,31 +286,25 @@ def create_studio_app(
                     decision = rate_limiter.check(_rate_limit_key(request, None))
                     if not decision.allowed:
                         response = _rate_limit_response(decision)
-                        _set_api_version_header(response, request.url.path)
+                        _set_api_headers(response, request.url.path)
                         return response
                     response = _api_error_response(
                         401,
                         str(exc),
                         headers={"WWW-Authenticate": "Bearer"},
                     )
-                    _set_api_version_header(response, request.url.path)
+                    _set_api_headers(response, request.url.path)
                     return response
         else:
             request.state.principal = configured_principal
         decision = rate_limiter.check(_rate_limit_key(request, request.state.principal))
         if not decision.allowed:
             response = _rate_limit_response(decision)
-            _set_api_version_header(response, request.url.path)
+            _set_api_headers(response, request.url.path)
             return response
         response = await call_next(request)
         _set_rate_limit_headers(response, decision)
-        path = request.url.path
-        if path.startswith("/api/v1/"):
-            response.headers["X-MechAgent-API-Version"] = "v1"
-        elif path.startswith("/api/") and path not in {"/api/docs", "/api/openapi.json"}:
-            response.headers["Deprecation"] = "true"
-            response.headers["Sunset"] = "2027-06-30"
-            response.headers["Link"] = '</api/v1>; rel="successor-version"'
+        _set_api_headers(response, request.url.path)
         return response
 
     def _rate_limit_key(request: Request, current: Principal | None) -> str:
@@ -281,9 +324,16 @@ def create_studio_app(
         response.headers["Retry-After"] = str(decision.retry_after)
         return response
 
-    def _set_api_version_header(response: Response, path: str) -> None:
+    def _set_api_headers(response: Response, path: str) -> None:
+        # 作业数据、身份摘要及一次性密钥均不能由浏览器或代理缓存。
+        if path.startswith("/api/"):
+            response.headers["Cache-Control"] = "no-store"
         if path.startswith("/api/v1/"):
             response.headers["X-MechAgent-API-Version"] = "v1"
+        elif path.startswith("/api/") and path not in {"/api/docs", "/api/openapi.json"}:
+            response.headers["Deprecation"] = "true"
+            response.headers["Sunset"] = "2027-06-30"
+            response.headers["Link"] = '</api/v1>; rel="successor-version"'
 
     def _set_rate_limit_headers(response: Response, decision: RateLimitDecision) -> None:
         if decision.limit is not None and decision.remaining is not None:
@@ -338,6 +388,8 @@ def create_studio_app(
     def payload(job: dict[str, Any], *, include_result: bool = True) -> dict[str, Any]:
         try:
             response = runtime().store.payload(job, include_result=include_result)
+        except ArtifactTransferError as exc:
+            raise HTTPException(503, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(409, str(exc)) from exc
         if response.get("result") is not None:
@@ -345,33 +397,119 @@ def create_studio_app(
         response["events"] = public_value(response.get("events", []), sanitize_paths=True)
         return response
 
-    def submit(
-        body: StudioRunRequest, request: Request, key: str | None, parent: str | None = None
-    ) -> dict[str, Any]:
-        request_text = body.request.strip()
-        if not request_text:
-            raise HTTPException(400, "请求不能为空。")
-        dispatcher = runtime()
+    def require_scope(request: Request, scope: StudioProjectScope, action: str) -> str:
         current = principal(request)
-        target_organization = body.organization or current.organization
-        if target_organization == "*":
-            raise HTTPException(400, "跨组织管理员提交作业时必须指定 organization。")
-        if current.organization != "*" and target_organization != current.organization:
-            raise HTTPException(403, "主体不能提交到其他组织。")
-        authorize(request, "submit", body.project_id, target_organization)
+        organization = scope.organization or current.organization
+        if organization == "*":
+            raise HTTPException(400, "跨组织管理员必须指定 organization。")
+        authorize(request, action, scope.project_id, organization)
+        return organization
+
+    @app.get("/api/v1/session")
+    def session(
+        request: Request,
+        project_id: str | None = Query(
+            None, min_length=1, max_length=128, pattern=_PROJECT_ID_PATTERN
+        ),
+        organization: str | None = Query(None, min_length=1, max_length=128),
+    ) -> StudioSession:
+        """返回当前主体；指定项目时同时确认工作台读写权限。"""
+
+        current = principal(request)
+        selected = None
+        if project_id is not None:
+            scope = StudioProjectScope(project_id=project_id, organization=organization)
+            target = require_scope(request, scope, "read")
+            selected = StudioSessionScope(
+                organization=target,
+                project_id=project_id,
+                can_submit=current.can("submit", project_id, target),
+            )
+        elif organization is not None:
+            raise HTTPException(400, "指定组织时需要同时选择项目。")
+        return StudioSession(
+            auth_required=configured_settings.auth_required,
+            subject=current.subject,
+            organization=current.organization,
+            roles=sorted(current.roles),
+            projects=sorted(current.project_ids),
+            scope=selected,
+        )
+
+    def case_config() -> MechAgentConfig:
+        try:
+            return MechAgent.from_config(config_path).config
+        except (OSError, ValueError) as exc:
+            raise HTTPException(503, "无法读取作业的执行配置。") from exc
+
+    def preflight(submission: StructuredCaseInput) -> PreparedStructuredCase:
+        config = case_config()
+        try:
+            return prepare_structured_case(
+                submission,
+                node_frame_limit=config.output.static_node_frame_limit,
+                min_mesh_quality=config.mesher.min_quality,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    def submit(
+        body: StudioRunRequest | StudioCaseRequest,
+        request: Request,
+        key: str | None,
+        parent: str | None = None,
+    ) -> dict[str, Any]:
+        request_text = body.request.strip() if isinstance(body, StudioRunRequest) else ""
+        if isinstance(body, StudioRunRequest) and not request_text:
+            raise HTTPException(400, "请求不能为空。")
+        target_organization = require_scope(request, body, "submit")
+        case_input_json = None
+        if isinstance(body, StudioCaseRequest):
+            submission = body.submission()
+            request_text = preflight(submission).case.case_id
+            case_input_json = submission.canonical_json()
+            use_llm_agents = False
+        else:
+            use_llm_agents = body.use_llm_agents
+        return enqueue(
+            request_text,
+            use_llm_agents,
+            request,
+            body.project_id,
+            target_organization,
+            key,
+            parent,
+            case_input_json,
+        )
+
+    def enqueue(
+        request_text: str,
+        use_llm_agents: bool,
+        request: Request,
+        project_id: str,
+        organization: str,
+        key: str | None,
+        parent: str | None,
+        case_input_json: str | None,
+        *,
+        input_file: JobInput | None = None,
+    ) -> dict[str, Any]:
+        dispatcher = runtime()
         if dispatcher.error:
             raise HTTPException(503, dispatcher.error)
         try:
             return dispatcher.store.submit(
                 request_text,
-                body.use_llm_agents,
+                use_llm_agents,
                 config_path,
                 max_queued=dispatcher.settings.max_queued,
                 idempotency_key=key,
                 parent_job_id=parent,
-                owner=current.subject,
-                project_id=body.project_id,
-                organization=target_organization,
+                owner=principal(request).subject,
+                project_id=project_id,
+                organization=organization,
+                case_input_json=case_input_json,
+                input_file=input_file,
             )
         except IdempotencyError as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -379,6 +517,57 @@ def create_studio_app(
             raise HTTPException(429, str(exc), headers={"Retry-After": "2"}) from exc
         except StorageQuotaError as exc:
             raise HTTPException(507, str(exc)) from exc
+        except (ArtifactTransferError, OSError) as exc:
+            raise HTTPException(503, "作业输入无法写入存储。") from exc
+
+    def cad_preview(
+        content: bytes,
+        source_format: CADFormat,
+        settings: CADSettings,
+        *,
+        include_surface: bool = False,
+    ) -> CADPreview:
+        if not cad_import_slot.acquire(blocking=False):
+            raise HTTPException(429, "CAD 导入正在处理其他请求。", headers={"Retry-After": "2"})
+        try:
+            return inspect_upload(content, source_format, settings, include_surface=include_surface)
+        except (CADPreviewUnavailable, OSError) as exc:
+            raise HTTPException(503, public_value(str(exc), sanitize_paths=True)) from exc
+        except ValueError as exc:
+            raise HTTPException(422, public_value(str(exc), sanitize_paths=True)) from exc
+        finally:
+            cad_import_slot.release()
+
+    def submit_cad(
+        submission: CADCaseInput,
+        content: bytes,
+        project_id: str,
+        organization: str,
+        request: Request,
+        key: str | None,
+        parent: str | None = None,
+    ) -> dict[str, Any]:
+        try:
+            check_cad_source_bytes(content, submission.source)
+            config = case_config()
+            check_cad_confirmation(
+                submission,
+                cad_preview(content, submission.source.format, config.cad),
+                submission.output_budget(config.output.static_node_frame_limit),
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return enqueue(
+            submission.case_id,
+            False,
+            request,
+            project_id,
+            organization,
+            key,
+            parent,
+            submission.canonical_json(),
+            input_file=JobInput(submission.source.artifact_path, content),
+        )
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -458,11 +647,7 @@ def create_studio_app(
         request_text = body.request.strip()
         if not request_text:
             raise HTTPException(400, "请求不能为空。")
-        current = principal(request)
-        target_organization = body.organization or current.organization
-        if target_organization == "*":
-            raise HTTPException(400, "跨组织管理员检查请求时必须指定 organization。")
-        authorize(request, "inspect", body.project_id, target_organization)
+        require_scope(request, body, "inspect")
         return cast(
             dict[str, Any],
             public_value(
@@ -484,9 +669,67 @@ def create_studio_app(
     ) -> dict[str, Any]:
         return payload(submit(body, request, idempotency_key))
 
+    @app.post("/api/v1/cases/inspect")
+    def inspect_case(body: StudioCaseRequest, request: Request) -> dict[str, Any]:
+        require_scope(request, body, "inspect")
+        return preflight(body.submission()).inspection()
+
+    @app.post("/api/v1/cases/jobs", status_code=202)
+    def submit_case(
+        body: StudioCaseRequest,
+        request: Request,
+        idempotency_key: str | None = Header(None, min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        return payload(submit(body, request, idempotency_key))
+
+    cad_routes = APIRouter(prefix="/api/v1/cad", route_class=BoundedCADRoute)
+
+    @cad_routes.post("/inspect", response_model=CADSurfaceInspection | CADPreview)
+    def inspect_cad(body: StudioCADPreviewRequest, request: Request) -> CADPreview:
+        require_scope(request, body, "inspect")
+        return cad_preview(
+            decode_cad_upload(body.content_base64),
+            body.format,
+            case_config().cad,
+            include_surface=body.include_surface,
+        )
+
+    @cad_routes.post("/jobs", status_code=202)
+    def submit_cad_job(
+        body: StudioCADCaseRequest,
+        request: Request,
+        idempotency_key: str | None = Header(None, min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        organization = require_scope(request, body, "submit")
+        return payload(
+            submit_cad(
+                body.case,
+                decode_cad_upload(body.content_base64),
+                body.project_id,
+                organization,
+                request,
+                idempotency_key,
+            )
+        )
+
+    app.include_router(cad_routes)
+
     @app.get("/api/jobs/{job_id}")
-    def read_job(job_id: str, request: Request) -> dict[str, Any]:
-        return payload(read(job_id, request))
+    def read_job(
+        job_id: str,
+        request: Request,
+        project_id: str | None = Query(
+            None, min_length=1, max_length=128, pattern=_PROJECT_ID_PATTERN
+        ),
+        organization: str | None = Query(None, min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        job = read(job_id, request)
+        # 按标识打开作业可限定当前工作台范围，且继续使用作业自身的授权规则。
+        if (project_id is not None and job["project_id"] != project_id) or (
+            organization is not None and job["organization"] != organization
+        ):
+            raise HTTPException(404, "当前项目中没有该作业。")
+        return payload(job)
 
     @app.get("/api/jobs")
     def list_jobs(
@@ -708,17 +951,19 @@ def create_studio_app(
     @app.post("/api/jobs/{job_id}/cancel", status_code=202)
     def cancel_job(job_id: str, request: Request) -> dict[str, Any]:
         job = read(job_id, request)
-        authorize(request, "cancel", str(job["project_id"]))
-        runtime().store.cancel(job_id)
-        job = read(job_id, request)
-        if job["status"] == "cancelled":
-            write_manifest(
-                runtime().store.directory(job_id),
-                status="cancelled",
-                details={"job_id": job_id, "error_code": "cancelled_before_start"},
-            )
-            runtime().store.index_artifacts(job_id)
-        return payload(job)
+        authorize(request, "cancel", str(job["project_id"]), str(job["organization"]))
+        store = runtime().store
+        if store.cancel(job_id):
+            try:
+                store.write_job_manifest(
+                    job_id, "cancelled", {"job_id": job_id, "error_code": "cancelled_before_start"}
+                )
+                store.index_artifacts(job_id)
+            except ArtifactTransferError as exc:
+                raise HTTPException(503, str(exc)) from exc
+            except (OSError, ValueError) as exc:
+                raise HTTPException(409, "取消作业的输入或证据清单无法校验。") from exc
+        return payload(read(job_id, request))
 
     @app.post("/api/jobs/{job_id}/retry", status_code=202)
     def retry_job(
@@ -727,22 +972,44 @@ def create_studio_app(
         idempotency_key: str | None = Header(None, min_length=1, max_length=128),
     ) -> dict[str, Any]:
         job = read(job_id, request)
-        authorize(request, "retry", str(job["project_id"]))
+        authorize(request, "retry", str(job["project_id"]), str(job["organization"]))
         if job["status"] not in TERMINAL:
             raise HTTPException(409, "只有终态作业可以重试。")
-        return payload(
-            submit(
-                StudioRunRequest(
-                    request=job["request"],
-                    use_llm_agents=job["use_llm_agents"],
-                    project_id=job["project_id"],
-                    organization=job["organization"],
-                ),
-                request,
-                idempotency_key,
-                job_id,
+        scope = {"project_id": job["project_id"], "organization": job["organization"]}
+        body: StudioRunRequest | StudioCaseRequest
+        if job["case_input_json"] is not None:
+            try:
+                original = STORED_CASE.validate_json(job["case_input_json"])
+            except ValidationError as exc:
+                raise HTTPException(409, "存档案例无法解析，不能重试。") from exc
+            if isinstance(original, CADCaseInput):
+                organization = require_scope(request, StudioProjectScope(**scope), "submit")
+                try:
+                    source = runtime().store.materialize_artifact(
+                        job_id, original.source.artifact_path
+                    )
+                    content = read_cad_source(source)
+                except ArtifactTransferError as exc:
+                    raise HTTPException(503, "CAD 源文件存储不可用。") from exc
+                except (KeyError, OSError, ValueError) as exc:
+                    raise HTTPException(409, "CAD 源文件缺失或完整性校验失败。") from exc
+                return payload(
+                    submit_cad(
+                        original,
+                        content,
+                        str(job["project_id"]),
+                        organization,
+                        request,
+                        idempotency_key,
+                        job_id,
+                    )
+                )
+            body = StudioCaseRequest(case=original.case, solver=original.solver, **scope)
+        else:
+            body = StudioRunRequest(
+                request=job["request"], use_llm_agents=job["use_llm_agents"], **scope
             )
-        )
+        return payload(submit(body, request, idempotency_key, job_id))
 
     @app.get("/api/jobs/{job_id}/evidence")
     def job_evidence(job_id: str, request: Request) -> dict[str, Any]:
@@ -786,8 +1053,11 @@ def create_studio_app(
             raise HTTPException(404, "作业对象不存在。") from exc
         except KeyError as exc:
             raise HTTPException(404, "作业对象不存在。") from exc
+        except ArtifactTransferError as exc:
+            raise HTTPException(503, str(exc)) from exc
         except (OSError, ValueError) as exc:
-            raise HTTPException(409, "作业对象完整性校验失败。") from exc
+            detail = str(exc) if isinstance(exc, ValueError) else "作业对象读取失败。"
+            raise HTTPException(409, detail) from exc
         return FileResponse(
             path,
             media_type=str(record["media_type"]),

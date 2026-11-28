@@ -35,7 +35,12 @@ from mechagent.evidence import (
 from mechagent.runtime.manager import JobManager
 from mechagent.runtime.process import identified_process, stop_process
 from mechagent.runtime.rate_limit import SlidingWindowRateLimiter
-from mechagent.runtime.store import IdempotencyError, JobStore, QueueFullError
+from mechagent.runtime.store import (
+    DATABASE_SCHEMA_VERSION,
+    IdempotencyError,
+    JobStore,
+    QueueFullError,
+)
 
 
 @pytest.fixture
@@ -382,7 +387,7 @@ def test_legacy_database_migrates_and_records_schema_versions(tmp_path: Path) ->
 
     store = JobStore(database)
     with store.connect() as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == DATABASE_SCHEMA_VERSION
         assert "organization" in {
             str(row[1]) for row in connection.execute("PRAGMA table_info(jobs)")
         }
@@ -395,9 +400,17 @@ def test_legacy_database_migrates_and_records_schema_versions(tmp_path: Path) ->
         assert connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name='job_artifacts'"
         ).fetchone()
-        assert [row[0] for row in connection.execute("SELECT version FROM schema_migrations")]
+        assert {row[1] for row in connection.execute("PRAGMA table_info(input_uploads)")} == {
+            "upload_id",
+            "digest",
+            "expires_at",
+        }
+        versions = connection.execute("SELECT version FROM schema_migrations ORDER BY version")
+        assert [row[0] for row in versions] == list(range(1, DATABASE_SCHEMA_VERSION + 1))
     migrated = store.get("legacy-job")
     assert migrated["config_hash"]
+    assert migrated["case_input_json"] is None
+    assert store.payload(migrated, include_result=False)["input_kind"] == "text"
     assert store.submit("新请求", False, config, max_queued=2)["status"] == "queued"
 
 
@@ -571,6 +584,32 @@ def test_manifest_detects_unlisted_files(tmp_path: Path) -> None:
     assert verify_manifest(path) == ["unlisted: unexpected.bin"]
 
 
+@pytest.mark.parametrize(
+    ("content", "diagnostic"),
+    [
+        ('{"schema_version":1,"artifacts":{"checked":true}}', "invalid_manifest: artifacts"),
+        ('{"schema_version":1,"artifacts":[{"path":"input.inp"}]}', "invalid_artifact: 0"),
+        ('{"schema_version":true,"artifacts":[]}', "invalid_manifest: schema_version"),
+        ('{"schema_version":2,"artifacts":[]}', "unsupported_manifest: schema_version"),
+        ('{"schema_version":', "invalid_manifest: JSON line 1 column 19"),
+    ],
+)
+def test_verify_evidence_reports_invalid_documents(
+    tmp_path: Path, content: str, diagnostic: str
+) -> None:
+    path = tmp_path / "manifest.json"
+    path.write_text(content, encoding="utf-8")
+    result = CliRunner().invoke(app, ["verify-evidence", str(path)])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout) == {"valid": False, "errors": [diagnostic]}
+
+
+def test_manifest_requires_listed_nested_manifest(tmp_path: Path) -> None:
+    path = write_manifest(tmp_path, status="succeeded", details={})
+    write_manifest(tmp_path / "nested", status="succeeded", details={})
+    assert verify_manifest(path) == ["unlisted: nested/manifest.json"]
+
+
 def test_manifest_binds_source_runtime_config_and_tool_provenance(tmp_path: Path) -> None:
     config = tmp_path / "mechagent.yaml"
     config.write_text("solver: calculix\n", encoding="utf-8")
@@ -639,6 +678,41 @@ def test_verify_manifest_can_require_provenance(tmp_path: Path) -> None:
 
     assert verify_manifest(path) == []
     assert verify_manifest(path, require_provenance=True) == ["missing_provenance"]
+    assert verify_manifest(path, expected_commit="a" * 40) == ["missing_provenance"]
+
+
+@pytest.mark.parametrize(
+    ("status", "source_commit", "dirty", "expected", "errors"),
+    [
+        ("passed", "a" * 40, False, "a" * 40, []),
+        ("failed", "a" * 40, False, "a" * 40, ["verification_not_passed"]),
+        ("succeeded", "a" * 40, False, "a" * 40, ["verification_not_passed"]),
+        ("passed", "b" * 40, False, "a" * 40, ["source_commit_mismatch"]),
+        ("passed", "a" * 40, True, "a" * 40, ["source_not_clean"]),
+        ("passed", "a" * 40, "unknown", "a" * 40, ["source_not_clean"]),
+        ("passed", "a" * 40, False, "a" * 7, ["invalid_expected_commit"]),
+    ],
+)
+def test_verify_evidence_checks_commit_and_passed_status(
+    tmp_path: Path,
+    status: str,
+    source_commit: str,
+    dirty: bool | str,
+    expected: str,
+    errors: list[str],
+) -> None:
+    (tmp_path / "result.json").write_text("{}", encoding="utf-8")
+    path = write_manifest(tmp_path, status=status, details={})
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["provenance"]["source"] = {"git_commit": source_commit, "git_dirty": dirty}
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    assert verify_manifest(path, require_provenance=True) == []
+    result = CliRunner().invoke(
+        app, ["verify-evidence", "--expected-commit", expected, "--require-passed", str(path)]
+    )
+    assert json.loads(result.stdout) == {"valid": not errors, "errors": errors}
+    assert result.exit_code == int(bool(errors))
 
 
 def test_artifact_records_hashes_nested_files_and_excludes_manifest(tmp_path: Path) -> None:

@@ -1,6 +1,6 @@
 # 能力与自然语言解析
 
-本文描述能力注册、自然语言任务解析、LLM 抽取契约与知识库。编排与通信见 [编排与 Agent 通信](orchestration.md)，几何建模边界见 [几何建模与网格边界](geometry_ai.md)，求解与网格见 [求解器、网格与后处理](solver_mesh.md)。
+本文描述能力注册、自然语言任务解析、LLM 抽取契约与知识库。编排与通信见 [编排与 Agent 通信](orchestration.md)，几何建模边界见 [CAD 导入、区域和网格](geometry_ai.md)，求解与网格见 [求解器、网格与后处理](solver_mesh.md)。
 
 ## 自然语言任务解析
 
@@ -13,21 +13,17 @@ TaskItem(case_id="STATIC-STRUCTURAL", capability_id="structural_static")
 
 `TaskItem.intent` 保存标准化意图与原始请求，`TaskItem.planner_llm_trace` 保存 Planner 识别记录。`TaskItem.case_id` 和 `TaskItem.title` 来自 `SimulationCapability` 声明。`SimulationCapability` 同时声明 Planner 描述、关键词、示例请求、默认网格器、默认求解器、请求分段器、请求匹配器、几何识别函数、缺参诊断函数、`ModelParams` 解析器、能力执行契约、LLM 抽取补充契约、模型编号、模型归一化函数和结果评价器。
 
-扩展能力通过 `register_capability()` 注册，通过 `unregister_capability()` 注销，Planner 按注册表顺序匹配用户请求；能力声明请求分段器时，Planner 先按该能力的分段器生成候选片段，再对每个片段调用该能力的匹配器并生成多个 `TaskItem`。同一语句中出现多个几何类型且无法拆分为完整任务时，Designer 阶段返回 `ambiguous_request`，报告保留「单一几何类型」诊断字段。本地匹配未命中且启用 LLM Agent 时，Planner 可让 LLM 根据能力描述、关键词和示例请求在已注册能力中选择能力意图，并叠加该能力的缺参诊断。
+扩展能力通过 `register_capability()` 注册。Planner 按注册顺序对候选文本片段调用能力匹配器。结构静力请求可用分号、句号或换行分成独立任务，每段应单独写明工程输入；无法归属的片段保留在原请求中。同一任务包含多种几何且无法拆分时，返回 `ambiguous_request`。本地匹配未命中且启用 LLM 辅助时，LLM 可以在已注册能力中选择候选；几何识别和缺项由该能力的确定性规则给出。
 
-Planner LLM 响应中的能力编号按注册表编号做大小写、空白和连字符归一化；缺参字段可由字符串数组或以中文顿号、逗号、分号、换行分隔的字符串表达；置信度可由数字或数字字符串表达，并限制在 0 到 1。
+SDK、CLI 和 Studio 的预检与运行使用同一套校验。`complete` 表示没有缺项，`execution_ready` 表示解析、参数范围、能力执行契约和案例置信度均通过。`ready` 要求所有任务可执行。`execution_blockers` 给出各任务的阻止原因，`errors` 记录错误码和缺项。预检不生成网格，也不启动求解。
 
-SDK/CLI/Studio 的 `inspect` 预检同时返回 `complete`、`confidence`、`execution_ready` 和 `execution_blockers`。只有缺项为空且置信度达到 `0.80` 时，预检才报告 `ready=true`；预检不会生成网格或启动求解。
-
-Designer 按 `capability_id` 从注册表获取解析器，先尝试生成本地结构化草案，并在启用 LLM Agent 时请求 LLM 生成 `ModelParams` JSON。本地结构化草案验证通过时优先进入求解参数，LLM 输出保留为审计记录；本地 parser 无法生成参数且 LLM 输出可通过校验时，Designer 采用 LLM 结构化参数。两条路径均不可用时，Designer 依据 `SimulationIntent.missing_fields` 返回缺参诊断。进入求解前的参数均需通过参数范围检查、能力执行契约和 `SimulationCase.execution_readiness()`；默认要求全部字段来源及载荷/边界区域来源的置信度不低于 `0.80`。缺失或低于门槛的来源只能保留为可迁移案例，不能进入网格和求解。能力声明了 `model_case_ids` 时，`ModelParams.case_id` 必须属于声明集合。
+Designer 使用能力的 `parser` 从原始请求生成 `ModelParams`，再检查 `model_case_ids`、参数范围和 `execution_validator`。启用 LLM 辅助时，Designer 记录结构化候选及其诊断；候选不补写尺寸、材料、约束或载荷，也不提高执行置信度。解析失败时保留原始原因：`missing_required_inputs` 表示缺项，`invalid_required_inputs` 表示无效单位或参数，`ambiguous_request` 表示存在多种解释。Sequential 和 LangGraph 均在网格前停止该任务。已有案例文件按其结构化输入契约提交。
 
 ### 单位与别名归一化
 
-LLM JSON 中显式出现的工程单位由框架确定性归一化：长度转为 mm，力转为 N，线载荷转为 N/mm，压力和弹性模量转为 MPa，密度转为 tonne/mm^3。无法识别的显式单位会进入 Designer trace 错误，不进入求解链路。
+文本尺寸和载荷归一为 mm、N、N/mm、MPa；明确写出的单位须完整匹配。紧凑尺寸组可共用一种长度单位，例如 `300×200×5 mm`；全组省略单位时按 mm 解释。组内使用不同单位时须逐项标注。相同字段的重述按换算后的数值核对，冲突时需要明确取值。带孔或槽的板在未给出坐标时使用板中心；指定中心时须同时给出 X、Y，偏心圆孔必须给出坐标。
 
-LLM JSON 中常见工程别名会在进入 Pydantic schema 前归一化：`concentrated`、`concentrated_force`、`point_force` 和 `tip_force` 转为 `force`，`clamped` 转为 `fixed`，自由度编号 `1..6` 转为 `ux/uy/uz/rx/ry/rz`。
-
-Designer 在 schema 校验前将中文几何类型、载荷类型、边界类型、方向、尺寸字段和材料字段归一化为枚举与标准字段。板的「向下/向上」按全局 Z 向解释，梁的「向下/向上」按全局 Y 向解释，实体的「拉伸/受拉/受压/压缩」按全局 X 向解释。LLM 输出中的 `analysis.nlgeom` 使用显式布尔语义；`linear`、`linear_static`、`geometrically_linear` 和 `small_deformation` 归一化为 `false`，不会被非空字符串规则误判为非线性。单一载荷或单一边界条件可由 LLM 以对象形式输出；Designer 将 `load`、`loads`、`loadings`、`load_condition`、`load_conditions` 以及 `bc`、`bcs`、`boundary_conditions`、`boundary_condition`、`boundaries`、`boundary` 统一归一化为 `ModelParams.loads` 和 `ModelParams.bcs` 数组。LLM 同时输出空复数字段和有效单数字段时，Designer 以非空对象或非空数组作为解析源。
+Designer 在校验 LLM 候选时将已知工程别名归一到 `ModelParams`：例如 `point_force` 转为 `force`，`clamped` 转为 `fixed`，自由度编号 `1..6` 转为 `ux/uy/uz/rx/ry/rz`。单位和布尔值按明确语义解释，单一载荷或边界对象转换为数组。错误保存在 Designer 审计记录中。
 
 SolverAgent 按同一 `capability_id` 获取结果评价器，将求解器输出转换为带参考值、误差和验收状态的 `SolverRunSummary`。
 
@@ -42,7 +38,7 @@ SolverAgent 按同一 `capability_id` 获取结果评价器，将求解器输出
 
 开孔薄板使用统一的 `ModelParams.geometry.dimensions` 字段：圆孔使用 `hole_count`、`hole_radius`、`hole_center_x/y` 与编号字段；槽孔使用 `slot_count`、`slot_length`、`slot_width`、`slot_center_x/y` 与编号字段。本地自然语言解析支持“槽长/槽宽”“槽孔长/槽孔宽”“长圆槽孔长/长圆槽孔宽”等工程表达。LLM JSON 可使用 `hole`、`holes`、`opening`、`openings`、`slot`、`slots`、`slotted_hole` 或 `obround_slot`，Designer 在进入 Pydantic schema 前归一到同一字段集合。
 
-内置材料目录位于 `mechagent.core.materials`，包含钢和铝合金，可通过别名匹配。材料数据以代码目录作为运行时单点来源。混凝土、钢筋混凝土、复合材料和碳纤维等材料名称不会按内置钢/铝别名自动匹配；这类请求需要显式给出 `E` 和 `nu` 作为等效各向同性线弹性参数，或由扩展能力提供专用材料模型。自然语言解析支持中文尺寸名以及 `length`、`width`、`height`、`thickness`、`section` 等英文尺寸表达。梁横向载荷和实体端面轴向载荷必须显式给出方向或拉压语义。缺失方向时，Planner/Designer 错误记录保留「载荷方向」或「端面载荷方向」缺参字段。
+内置材料目录位于 `mechagent.core.materials`，包含钢和铝合金，可通过别名匹配。同一模型匹配到不同目录材料时须明确选材。混凝土、钢筋混凝土、复合材料和碳纤维等材料名称不会按内置钢/铝别名自动匹配；这类请求需要显式给出 `E` 和 `nu` 作为等效各向同性线弹性参数，或由扩展能力提供专用材料模型。自然语言解析支持中文尺寸名以及 `length`、`width`、`height`、`thickness`、`section` 等英文尺寸表达。梁的上、下对应全局 Y 轴，实体的拉伸、压缩对应全局 X 轴，板的上、下对应全局 Z 轴。梁和实体需要显式方向或拉压语义；板压力未指定方向时沿 −Z。多端固定、非四边简支或非线性等不同于表中模型的条件须另选相符的建模入口。
 
 示例请求：
 
@@ -57,9 +53,30 @@ python -m mechagent.cli run "solve a steel beam length 1000mm, section 20mm x 40
 
 模型归一化、参数范围与执行契约的 Schema 细节见 [架构与数据契约](architecture.md)。
 
+## 结构化矩形实体静力 {#structured-static}
+
+`StructuredCaseInput` 封装 `SimulationCase` 和后端注册名。CLI、Python SDK 和 Studio 复用 `prepare_structured_case()`。它将几何、材料与载荷换算到 N、mm、MPa 基线，验证字段来源、命名区域和求解范围后，给出求解器、网格器及预计规模。
+
+| 项目 | 输入约束 |
+| --- | --- |
+| 几何与坐标 | `length`、`width`、`height` 定义的矩形实体；全局 XYZ、原点为零 |
+| 材料和边界 | 各向同性线弹性；根端 `ux`、`uy`、`uz` 位移均为零 |
+| 载荷 | 一个轴向端面合力或端面压力；各步按 `load_scale` 调整，零比例卸载 |
+| 网格 | `C3D8` 或 `C3D8R`，[全局尺寸、截面划分、截面边缘和固定端加密](solver_mesh.md#structured-hex-layout)；满足[文件案例输出预算](local_setup.md#static-output-budget) |
+| 分析步 | 最多 16 个线弹性静力步；CalculiX 每步一个增量，Abaqus 每步 1 至 100 个固定增量，按间隔和末帧输出 |
+| 结果请求 | mm 单位的节点位移向量、分量或模长 |
+
+在 `model.mesh.element_type` 声明单元类型；自然语言矩形实体使用 `C3D8R`。预检返回所选类型、预计节点数、单元数和输出帧数，以及显式划分与加密的实际尺寸。[双后端真实算例](validation.md#verify-structured-studio)给出各离散方式的验收范围。
+
+案例文件上限为 256 KiB。`mesh_file`、`metadata` 与 `cad_partition` 必须为空，因此该入口不接收外部 CAD、网格或求解器文件。适配器支持范围见[求解器、网格与后处理](solver_mesh.md)，示例和提交方式见[案例文件](studio_ui.md#structured-case)。
+
 ## CAD 几何到求解
 
-除纯自然语言入口外，能力解析支持从 CAD 形体获取几何、由自然语言补全材料、载荷与边界，形成受限的「CAD 文件 → 参数模型」链路。`GeometryAgent` 调用 CAD 内核导入 STEP/IGES/BREP 并产出 `GeometryCandidate`（几何类型、包围盒尺寸、`CADArtifact`、`GeometryValidation`、`RegionBinding`、源文件摘要、当前摘要内可追踪的拓扑实体和区域候选）；`parse_static_model_params_from_geometry(candidate, completion)` 把这些摘要写入 `ModelParams.metadata.cad_geometry`，再按几何类型解释尺寸（梁取最长边为长度、其余两边为截面，板取最薄边为厚度，实体取长宽高），与描述材料、载荷和边界的自然语言补全合成完整请求，复用既有结构静力解析器。`SimulationCase.from_model_params()` 只按明确规则把 `root`、`tip`、`top_surface`、`bottom_surface` 和 `all_edges` 映射到唯一且置信度达标的 CAD 面/边拓扑 ID；状态为 `ambiguous`、`unresolved` 或缺少拓扑 ID 的区域保留 `unknown`，执行前拒绝。该路径重建当前受支持的参数模型，不证明任意 CAD 原始拓扑已经成为求解网格；几何类型由包围盒按薄度与细长比推断，可能与用户意图不一致，后续由特征识别与载荷语义协同细化。
+[CAD 文件入口](geometry_ai.md#cad-file-case)通过 `CADCaseInput` 将源摘要、外部固定及受载面、材料和有序载荷步转换成 `SimulationCase`，不依赖 LLM 解析。多实体 BREP 必须具有共享拓扑，并显式确认材料与连接。操作见 [Studio CAD 文件](studio_ui.md#studio-cad-file)，真实算例见[双后端验收](validation.md#verify-studio-cad)。
+
+在编排层，`parse_static_model_params_from_geometry(candidate, completion)` 将 CAD 候选与材料、载荷和约束转换成 `ModelParams`。`GeometryCandidate.to_model_metadata()` 携带 CAD 来源，`SimulationCase.regions` 绑定命名区域；不能唯一映射时保留诊断。底层实体路径还支持多载荷区域、定向牵引和边区域局部加密，适用条件见[几何与网格](geometry_ai.md)。
+
+离线后处理支持在 CAD 四面体结果间按[共同点或整网格传递](solver_mesh.md#cad-mesh-field-transfer)对照位移和原生积分点场。适用范围和限制以[真实算例](validation.md#verify-cad-mesh-transfer)为准。
 
 ## LLM 接入
 
@@ -70,9 +87,8 @@ python -m mechagent.cli run "solve a steel beam length 1000mm, section 20mm x 40
 - 本地前置校验：空 prompt 或缺少 `base_url`、`api_key`、`model` 时不进入 provider 调用。
 - 默认配置：`orchestrator.use_llm_agents: false`，生产求解使用确定性 schema 与工具链闭环。远端 LLM 结构化抽取与审阅通过 CLI `--llm-agents`、SDK `use_llm_agents=True` 或配置项显式开启。
 - 调用策略：Planner 和 Designer 的结构化输出保留默认 HTTP 超时和重试；非关键工程审阅使用短超时和单次尝试，远端慢响应不会长时间阻塞网格、求解、后处理和报告主链路。
-- 缺参补齐与门禁：Planner 已记录必要字段缺失时，Designer 仍尝试 LLM 结构化补齐；本地 parser 和 LLM 均无法生成可执行参数时返回缺参诊断。
 - 本地参数优先：能力 parser 生成验证通过的本地 `ModelParams` 时，Designer 不用 LLM 输出覆盖用户已解析参数。
-- 模型编号契约：能力声明 `model_case_ids` 时，Designer 拒绝声明范围外的 `ModelParams.case_id`。
+- 模型编号契约：能力声明 `model_case_ids` 时，Designer 拒绝执行声明范围外的 `ModelParams.case_id`，并记录候选模型编号错误。扩展的 `parser` 必须独立从输入构造案例；仅能生成候选的扩展需要在其结构化入口接受用户确认的数据。
 
 ### 脱敏与公开摘要
 

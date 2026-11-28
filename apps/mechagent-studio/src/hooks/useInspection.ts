@@ -1,55 +1,43 @@
 import { useEffect, useState } from "react";
-import { inspectRequest } from "../lib/api";
+import type { StudioApi } from "../lib/api";
 import { INSPECTION_DEBOUNCE_MS } from "../lib/constants";
 import type { StudioInspectionResponse } from "../types";
 
 /** 输入变化后防抖触发运行前预检。 */
-export function useInspection(request: string) {
-  const [inspection, setInspection] = useState<StudioInspectionResponse | null>(null);
-  const [inspectionRunning, setInspectionRunning] = useState(false);
+export function useInspection(api: StudioApi, request: string) {
+  const requestText = request.trim();
+  const [checked, setChecked] = useState<{
+    api: StudioApi; request: string; response: StudioInspectionResponse;
+  }>();
 
   useEffect(() => {
-    const requestText = request.trim();
     if (!requestText) {
-      setInspection(null);
-      setInspectionRunning(false);
-      return undefined;
+      setChecked(undefined);
+      return;
     }
-
     const controller = new AbortController();
-    let cancelled = false;
-    setInspectionRunning(true);
+    function record(response: StudioInspectionResponse) {
+      if (!controller.signal.aborted) setChecked({ api, request: requestText, response });
+    }
     const timeoutId = window.setTimeout(() => {
-      void inspectRequest(requestText, controller.signal)
-        .then((data) => {
-          if (!cancelled) {
-            setInspection(data);
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setInspection({
-              success: false,
-              ready: false,
-              request: requestText,
-              tasks: [],
-              errors: [{ node: "studio", code: "unknown_error", message: "预检服务不可用。" }]
-            });
-          }
-        })
-        .finally(() => {
-          if (!cancelled) {
-            setInspectionRunning(false);
-          }
-        });
+      void api.inspectRequest(requestText, controller.signal)
+        .then(record)
+        .catch(() => record({
+          success: false,
+          ready: false,
+          request: requestText,
+          tasks: [],
+          errors: [{ node: "studio", code: "unknown_error", message: "预检服务不可用。" }],
+        }));
     }, INSPECTION_DEBOUNCE_MS);
 
     return () => {
-      cancelled = true;
       controller.abort();
       window.clearTimeout(timeoutId);
     };
-  }, [request]);
+  }, [api, requestText]);
 
-  return { inspection, inspectionRunning };
+  // 预检结果只用于同一 API 作用域下的相同请求。
+  const inspection = checked?.api === api && checked.request === requestText ? checked.response : null;
+  return { inspection, inspectionRunning: Boolean(requestText && !inspection) };
 }

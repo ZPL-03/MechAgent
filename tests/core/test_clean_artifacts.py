@@ -112,13 +112,28 @@ def test_clean_artifacts_scan_tolerates_vanished_paths(
     assert list(clean_artifacts._iter_repo_paths(".pytest_cache")) == [cache]
 
 
-def test_default_cleanup_preserves_runs(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+def test_default_cleanup_preserves_runs_and_knowledge_sources(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setattr(clean_artifacts, "REPO_ROOT", tmp_path)
-    output = tmp_path / "mechagent_output"
-    output.mkdir()
-    (output / "evidence.dat").write_text("result")
+    preserved = (
+        tmp_path / "mechagent_output" / "evidence.dat",
+        tmp_path / "mechagent_output" / "release" / "dist" / "package.whl",
+        tmp_path / "mechagent_output" / ".studio" / "jobs" / "run" / "build" / "mesh.inp",
+        tmp_path / "knowledge" / "sources" / "build" / "handbook.md",
+    )
+    for path in preserved:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("evidence", encoding="utf-8")
+    workspace_dist = tmp_path / "dist"
+    workspace_dist.mkdir()
+    (workspace_dist / "package.whl").write_bytes(b"build")
+
+    assert clean_artifacts.main(["--dry-run"]) == 0
+    assert capsys.readouterr().out.splitlines() == [str(workspace_dist)]
     assert clean_artifacts.main([]) == 0
-    assert (output / "evidence.dat").exists()
+    assert all(path.read_text(encoding="utf-8") == "evidence" for path in preserved)
+    assert not workspace_dist.exists()
 
 
 def test_cleanup_removes_common_cache_files_and_dry_run_is_non_destructive(
@@ -224,6 +239,33 @@ def test_studio_runtime_cleanup_refuses_corrupt_database(
         clean_artifacts.main(["--include-studio-runtime"])
 
     assert database.exists()
+
+
+def test_default_cleanup_preserves_studio_evidence_under_dist(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    monkeypatch.setattr(clean_artifacts, "REPO_ROOT", tmp_path)
+    dist = tmp_path / "dist"
+    manifests = [
+        dist / name / "manifest.json"
+        for name in (
+            "studio-browser-evidence",
+            "studio-browser-auth-evidence",
+            "studio-http-evidence",
+        )
+    ]
+    for path in manifests:
+        path.parent.mkdir(parents=True)
+        path.write_text('{"status":"passed"}', encoding="utf-8")
+    cache = dist / ".cache"
+    cache.mkdir()
+
+    assert clean_artifacts.main([]) == 0
+    assert all(path.is_file() for path in manifests)
+    assert not cache.exists()
+
+    assert clean_artifacts.main(["--include-runs"]) == 0
+    assert not dist.exists()
 
 
 def test_cleanup_preserves_tracked_files(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:

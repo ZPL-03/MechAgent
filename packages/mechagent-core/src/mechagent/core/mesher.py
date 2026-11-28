@@ -7,10 +7,12 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator, model_validator
 
-from mechagent.core.models import ModelParams
+from mechagent.core.models import CADCurvePairSpec, ModelParams
 from mechagent.core.regions import canonical_region_name
+
+CADVolumeOptimization = Literal["none", "netgen"]
 
 
 class MeshConfig(BaseModel):
@@ -20,7 +22,8 @@ class MeshConfig(BaseModel):
         work_dir: 网格输出目录。
         seed_size: 全局网格种子尺寸，单位为 mm。
         min_quality: 最小网格质量阈值。
-        healing: CAD 直接网格是否在导入后执行 Gmsh OCC 修复；参数化网格器忽略该字段。
+        healing: CAD 直接网格是否在导入后执行 Gmsh OCC 修复。
+        cad_volume_optimization: CAD 直接网格的体单元优化方式。
 
     Returns:
         MeshConfig: 经过校验的网格器配置。
@@ -39,6 +42,7 @@ class MeshConfig(BaseModel):
     seed_size: float = Field(default=5.0, gt=0)
     min_quality: float = Field(default=0.3, ge=0, le=1)
     healing: bool = True
+    cad_volume_optimization: CADVolumeOptimization = "none"
 
     @field_validator("seed_size", "min_quality")
     @classmethod
@@ -91,6 +95,28 @@ class MeshLocalSizeProvenance(BaseModel):
         return self
 
 
+CAD_CURVE_PAIR_TOLERANCE_MM = 1.0e-6
+
+
+class MeshCurvePairMapping(BaseModel):
+    """平移配对的 CAD 边及其一一对应的 INP 节点。"""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    spec: CADCurvePairSpec
+    node_pairs: list[tuple[PositiveInt, PositiveInt]] = Field(min_length=2)
+    max_offset_error_mm: float = Field(ge=0.0, le=CAD_CURVE_PAIR_TOLERANCE_MM)
+
+    @model_validator(mode="after")
+    def _validate_mapping(self) -> "MeshCurvePairMapping":
+        reference, target = map(set, zip(*self.node_pairs, strict=True))
+        if len(reference) != len(self.node_pairs) or len(target) != len(self.node_pairs):
+            raise ValueError("CAD 边配对节点必须一一对应。")
+        if not reference.isdisjoint(target):
+            raise ValueError("CAD 边配对必须保留不同的节点编号。")
+        return self
+
+
 class MeshProvenance(BaseModel):
     """成功网格的输入、输出和门禁摘要。
 
@@ -118,7 +144,12 @@ class MeshProvenance(BaseModel):
     )
     solid_count: int = Field(default=1, ge=1)
     part_ids: list[str] = Field(default_factory=list, max_length=4096)
-    connection_semantics: Literal["single_part", "unconnected_parts"] = "single_part"
+    connection_semantics: Literal[
+        "single_part", "unconnected_parts", "shared_faces_unbound", "shared_nodes"
+    ] = "single_part"
+    shared_face_ids: list[str] = Field(default_factory=list, max_length=4096)
+
+    translated_curve_pairs: list[MeshCurvePairMapping] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _local_size_fields_are_consistent(self) -> "MeshProvenance":

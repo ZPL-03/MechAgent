@@ -25,6 +25,7 @@ class StaticLanguageCase:
     geometry_type: str
     load_type: str
     model_case_id: str
+    reference_required: bool = True
 
 
 STATIC_LANGUAGE_CASES = tuple(
@@ -34,6 +35,7 @@ STATIC_LANGUAGE_CASES = tuple(
         geometry_type=example.geometry_type,
         load_type=example.load_type,
         model_case_id=example.model_case_id,
+        reference_required=example.model_case_id != "STATIC-PERFORATED-PLATE",
     )
     for example in all_examples(capability_id="structural_static")
 )

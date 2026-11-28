@@ -1,0 +1,37 @@
+{
+  "solver": "calculix",
+  "case": {
+    "schema_version": 1,
+    "case_id": "AXIAL-SOLID",
+    "units": { "length": "mm", "force": "N", "stress": "MPa" },
+    "model": {
+      "geometry": { "type": "solid", "dimensions": { "length": 200, "width": 20, "height": 20 } },
+      "material": { "E": 210000, "nu": 0.3, "rho": 7.85e-9 },
+      "loads": [{ "type": "force", "region": "end_face", "magnitude": 4000, "direction": [1, 0, 0] }],
+      "bcs": [{ "type": "fixed", "region": "root", "dofs": ["ux", "uy", "uz"], "values": [0, 0, 0] }],
+      "mesh": { "element_type": "C3D8R", "seed_size": 5 },
+      "analysis": { "type": "static" }
+    },
+    "regions": {
+      "root": { "name": "root", "provenance": { "source": "file", "confidence": 1 } },
+      "end_face": { "name": "end_face", "provenance": { "source": "file", "confidence": 1 } }
+    },
+    "provenance": {
+      "geometry": { "source": "file", "confidence": 1 },
+      "material": { "source": "file", "confidence": 1 },
+      "loads": { "source": "file", "confidence": 1 },
+      "bcs": { "source": "file", "confidence": 1 },
+      "mesh": { "source": "file", "confidence": 1 },
+      "analysis": { "source": "file", "confidence": 1 }
+    },
+    "load_steps": [
+      { "step_id": "full", "sequence": 1, "load_scale": 1 },
+      { "step_id": "half", "sequence": 2, "load_scale": 0.5 },
+      { "step_id": "unload", "sequence": 3, "load_scale": 0 },
+      { "step_id": "reload", "sequence": 4, "load_scale": 0.75 }
+    ],
+    "result_fields": [
+      { "name": "displacement", "quantity": "U", "location": "node", "invariant": "magnitude", "unit": "mm" }
+    ]
+  }
+}

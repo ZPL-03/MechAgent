@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import html
 import math
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, cast
 
-_FRD_FLOAT_PATTERN = re.compile(r"[+-]?(?:(?:\d+\.\d*)|(?:\.\d+)|(?:\d+))(?:[Ee][+-]\d{2,3})?")
+from mechagent.core.adapters.calculix import read_frd_final_nodal_fields
+from mechagent.core.exceptions import SolverError
+from mechagent.core.models.geometry import STRUCTURED_HEXAHEDRA
+
+_INP_ELEMENT_ARITIES = {
+    "beam": {"B31": 2},
+    "plate": {"S3": 3, "S4": 4, "S4R": 4, "CPS4": 4},
+    "solid": {"C3D4": 4, "C3D10": 10, **{kind.value: 8 for kind in STRUCTURED_HEXAHEDRA}},
+}
 
 
 @dataclass(frozen=True)
@@ -23,6 +30,7 @@ class Visualization:
     svg: str
     caption: str
     scene: dict[str, Any] | None = None
+    archive: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -34,6 +42,8 @@ class Visualization:
         }
         if self.scene is not None:
             data["scene"] = self.scene
+        if self.archive is not None:
+            data["archive"] = self.archive
         return data
 
 
@@ -51,7 +61,14 @@ def visualizations_from_summary(summary: dict[str, Any]) -> list[Visualization]:
             continue
         geometry = _dict_value(model_params.get("geometry"))
         geometry_type = str(geometry.get("type", "unknown")).lower()
-        data = _task_field_data(task)
+        try:
+            data = _task_field_data(task, geometry_type)
+        except (OSError, ValueError):
+            visuals.append(_message_visualization(task, "无法读取求解输入中的网格连接。"))
+            continue
+        except SolverError:
+            visuals.append(_message_visualization(task, "无法读取 FRD 的最终解帧。"))
+            continue
         if geometry_type == "beam":
             visuals.append(_beam_visualization(task, model_params, solver_result, data))
         elif geometry_type == "plate":
@@ -63,7 +80,7 @@ def visualizations_from_summary(summary: dict[str, Any]) -> list[Visualization]:
     return visuals
 
 
-def _task_field_data(task: dict[str, Any]) -> "_FieldData":
+def _task_field_data(task: dict[str, Any], geometry_type: str) -> "_FieldData":
     solver_result = _dict_value(task.get("solver_result"))
     mesh_result = _dict_value(task.get("mesh_result"))
     output_files = [Path(str(item)) for item in _list_value(solver_result.get("output_files"))]
@@ -74,29 +91,49 @@ def _task_field_data(task: dict[str, Any]) -> "_FieldData":
         [*_paths_with_suffix(output_files, ".inp"), mesh_file],
     )
     frd_file = _first_existing_path(_paths_with_suffix(output_files, ".frd"))
-    nodes = _parse_nodes(input_file) if input_file else {}
-    elements = _parse_elements(input_file) if input_file else []
-    displacements, stresses = _parse_frd_fields(frd_file) if frd_file else ({}, {})
-    displacements = _align_vector_field_to_nodes(nodes, displacements, reducer="average")
-    stresses = _align_stress_field_to_nodes(nodes, stresses)
+    nodes, elements = _parse_inp_mesh(input_file, geometry_type) if input_file else ({}, [])
+    fields = read_frd_final_nodal_fields(frd_file) if frd_file and elements else {}
+    displacement_values = fields.get("displacement", {}).get("values", {})
+    stress_values = fields.get("stress", {}).get("values", {})
+    displacements = {int(label): (v[0], v[1], v[2]) for label, v in displacement_values.items()}
+    stresses = {int(label): _stress_tuple(tuple(v)) for label, v in stress_values.items()}
+    if geometry_type in {"beam", "plate"}:
+        # CalculiX 梁、壳的展开节点需先归并；实体节点直接按求解标签对应。
+        displacements = _align_vector_field_to_nodes(nodes, displacements)
+        stresses = _align_stress_field_to_nodes(nodes, stresses)
     return _FieldData(
         nodes=nodes,
         elements=elements,
-        displacements=displacements,
-        stresses=stresses,
-        has_real_mesh=bool(input_file and nodes and elements),
-        has_real_results=bool(frd_file and (displacements or stresses)),
+        displacements={label: displacements[label] for label in nodes}
+        if nodes.keys() <= displacements.keys()
+        else {},
+        stresses={label: stresses[label] for label in nodes}
+        if nodes.keys() <= stresses.keys()
+        else {},
     )
+
+
+@dataclass(frozen=True)
+class _MeshElement:
+    label: int
+    type: str
+    nodes: tuple[int, ...]
 
 
 @dataclass(frozen=True)
 class _FieldData:
     nodes: dict[int, tuple[float, float, float]]
-    elements: list[tuple[int, ...]]
+    elements: list[_MeshElement]
     displacements: dict[int, tuple[float, float, float]]
     stresses: dict[int, tuple[float, float, float, float, float, float]]
-    has_real_mesh: bool
-    has_real_results: bool
+
+    @property
+    def has_real_mesh(self) -> bool:
+        return bool(self.nodes and self.elements)
+
+    @property
+    def has_real_results(self) -> bool:
+        return bool(self.displacements or self.stresses)
 
 
 @dataclass(frozen=True)
@@ -124,23 +161,29 @@ def _scene_payload(
     elements = data.elements
     displacements = data.displacements
     fields = _scene_fields(displacements, data.stresses)
-    default_field = fields[0]
-    deformation_scale = _scene_deformation_scale(geometry_type, nodes, displacements, mode)
+    peak = max((math.hypot(*disp) for disp in displacements.values()), default=0.0)
+    deformation_scale = _scene_deformation_scale(geometry_type, nodes, peak, mode)
     original_bounds = _scene_bounds(nodes)
     deformed_bounds = _scene_deformed_bounds(nodes, displacements, deformation_scale)
     node_entries = [
         {
             "id": node_id,
             "position": [point[0], point[1], point[2]],
-            "displacement": [disp[0], disp[1], disp[2]],
-            "scalar": default_field.values.get(node_id, 0.0),
-            "fields": {field.key: field.values.get(node_id, 0.0) for field in fields},
+            **({"displacement": list(displacements[node_id])} if displacements else {}),
+            **(
+                {
+                    "scalar": fields[0].values[node_id],
+                    "fields": {field.key: field.values[node_id] for field in fields},
+                }
+                if fields
+                else {}
+            ),
         }
         for node_id, point in sorted(nodes.items())
-        for disp in [displacements.get(node_id, (0.0, 0.0, 0.0))]
     ]
     element_entries = [
-        {"id": index + 1, "nodes": list(element)} for index, element in enumerate(elements)
+        {"id": element.label, "type": element.type, "nodes": list(element.nodes)}
+        for element in elements
     ]
     mesh_metadata = _dict_value(_dict_value(solver_result.get("mesh_metadata")))
     result_meta = {
@@ -150,6 +193,8 @@ def _scene_payload(
         "reference": _optional_float(solver_result.get("reference")),
         "relative_error": _optional_float(solver_result.get("relative_error")),
         "tolerance": _optional_float(solver_result.get("tolerance")),
+        "absolute_error": _optional_float(solver_result.get("absolute_error")),
+        "absolute_tolerance": _optional_float(solver_result.get("absolute_tolerance")),
         "passed": bool(solver_result.get("passed", False)),
         "verification_status": str(solver_result.get("verification_status", "unverified")),
     }
@@ -160,32 +205,17 @@ def _scene_payload(
         "geometry_type": geometry_type,
         "dimensions": dimensions,
         "mesh": {
-            "element_type": str(mesh.get("element_type", "")),
+            "element_type": " / ".join(sorted({element.type for element in elements})),
             "seed_size": _optional_float(mesh.get("seed_size")),
-            "node_count": mesh_metadata.get("node_count") or len(nodes),
-            "element_count": mesh_metadata.get("element_count") or len(elements),
+            "node_count": len(nodes),
+            "element_count": len(elements),
             "source": str(mesh_metadata.get("source", "solver")),
             "quality": _dict_value(_dict_value(solver_result.get("mesh_metadata")).get("quality")),
         },
         "nodes": node_entries,
         "elements": element_entries,
-        "scalar": {
-            "name": default_field.name,
-            "unit": default_field.unit,
-            "min": min(default_field.values.values()) if default_field.values else 0.0,
-            "max": max(default_field.values.values()) if default_field.values else 0.0,
-        },
-        "fields": [
-            {
-                "key": field.key,
-                "name": field.name,
-                "unit": field.unit,
-                "kind": field.kind,
-                "min": min(field.values.values()) if field.values else 0.0,
-                "max": max(field.values.values()) if field.values else 0.0,
-            }
-            for field in fields
-        ],
+        **({"scalar": _field_metadata(fields[0])} if fields else {}),
+        "fields": [_field_metadata(field) for field in fields],
         "loads": _scene_loads(model_params),
         "boundary_conditions": _scene_boundary_conditions(model_params),
         "deformation_scale": deformation_scale,
@@ -197,6 +227,17 @@ def _scene_payload(
         "result": result_meta,
         "has_real_mesh": data.has_real_mesh,
         "has_real_results": data.has_real_results,
+    }
+
+
+def _field_metadata(field: _SceneField) -> dict[str, Any]:
+    return {
+        "key": field.key,
+        "name": field.name,
+        "unit": field.unit,
+        "kind": field.kind,
+        "min": min(field.values.values()),
+        "max": max(field.values.values()),
     }
 
 
@@ -264,10 +305,7 @@ def _scene_fields(
                     name="U 位移模量",
                     unit="mm",
                     kind="displacement",
-                    values={
-                        node_id: math.sqrt(sum(component * component for component in disp))
-                        for node_id, disp in displacements.items()
-                    },
+                    values={node_id: math.hypot(*disp) for node_id, disp in displacements.items()},
                 ),
                 _SceneField(
                     key="ux",
@@ -362,24 +400,14 @@ def _von_mises(stress: tuple[float, float, float, float, float, float]) -> float
 def _scene_deformation_scale(
     geometry_type: str,
     nodes: dict[int, tuple[float, float, float]],
-    displacements: dict[int, tuple[float, float, float]],
+    peak_displacement: float,
     mode: str,
 ) -> float:
     if mode == "geometry":
         return 0.0
-    if geometry_type == "beam":
-        max_component = max((abs(disp[1]) for disp in displacements.values()), default=0.0)
-        length = _span([point[0] for point in nodes.values()], 1000.0)
-        return _deformation_scale(length, max_component, 0.28)
-    if geometry_type == "plate":
-        max_component = max((abs(disp[2]) for disp in displacements.values()), default=0.0)
-        length = _span([point[0] for point in nodes.values()], 300.0)
-        return _deformation_scale(length, max_component, 0.22)
-    if geometry_type == "solid":
-        max_component = max((abs(disp[0]) for disp in displacements.values()), default=0.0)
-        length = _span([point[0] for point in nodes.values()], 200.0)
-        return _deformation_scale(length, max_component, 0.18)
-    return 1.0
+    span = max(max(axis) - min(axis) for axis in zip(*nodes.values(), strict=True))
+    ratio = {"beam": 0.28, "plate": 0.22, "solid": 0.18}.get(geometry_type, 0.18)
+    return _deformation_scale(span, peak_displacement, ratio)
 
 
 def _scene_bounds(
@@ -540,7 +568,7 @@ def _plate_visualization(
     displacements = data.displacements
     length = _span([point[0] for point in nodes.values()], 300.0)
     width = _span([point[1] for point in nodes.values()], 200.0)
-    elements = [element for element in data.elements if len(element) in {3, 4}]
+    elements = [element.nodes for element in data.elements]
     if not elements:
         return _message_visualization(task, "真实网格不含可绘制的板单元。")
     uz_values = [abs(displacements.get(node_id, (0.0, 0.0, 0.0))[2]) for node_id in nodes]
@@ -611,6 +639,17 @@ def _solid_visualization(
     missing = _missing_result_data(data)
     if missing:
         return _message_visualization(task, missing)
+    if any(element.type in {"C3D4", "C3D10"} for element in data.elements):
+        caption = "几何视图显示有限元网格外表面。结果场量取自 CalculiX FRD 最终解帧。"
+        message = _message_visualization(task, "四面体网格和结果场需要 WebGL 视图。")
+        return Visualization(
+            task_id=message.task_id,
+            title=message.title,
+            kind="solid",
+            svg=message.svg,
+            caption=caption,
+            scene=_scene_payload(task, model_params, solver_result, data, mode="result"),
+        )
     nodes = data.nodes
     displacements = data.displacements
     length = _span([point[0] for point in nodes.values()], 200.0)
@@ -625,16 +664,9 @@ def _solid_visualization(
 <svg viewBox="0 0 740 320" role="img" aria-label="{_esc(_title(task))} solid visualization" xmlns="http://www.w3.org/2000/svg">
   <rect x="0" y="0" width="740" height="320" rx="10" fill="#f7f8fb"/>
   <text x="28" y="34" class="title">{_esc(_title(task))}</text>
-  <text x="28" y="56" class="meta">C3D8R 实体模型 · 蓝色为轴向变形外形</text>
+  <text x="28" y="56" class="meta">实体包围盒 · 蓝色为放大后的变形包围盒</text>
   <g opacity="0.7">{original}</g>
   <g>{deformed}</g>
-  <path
-    d="M640 126 L690 126 M690 126 L674 116 M690 126 L674 136"
-    fill="none"
-    stroke="#dc2626"
-    stroke-width="4"
-    stroke-linecap="round"/>
-  <text x="606" y="106" class="load">端面载荷</text>
   <rect x="28" y="270" width="684" height="34" rx="6" fill="#ffffff" stroke="#e5e7eb"/>
   <text x="44" y="292" class="metric">{_esc(_metric_label(solver_result))}</text>
 </svg>
@@ -644,7 +676,7 @@ def _solid_visualization(
         title=_title(task),
         kind="solid",
         svg=_style_svg(svg),
-        caption="实体图使用求解器输出的真实节点位移绘制变形外形；蓝色外框为放大后的变形状态。",
+        caption="结果场量取自 CalculiX FRD 最终解帧。",
         scene=_scene_payload(task, model_params, solver_result, data, mode="result"),
     )
 
@@ -671,7 +703,7 @@ def _missing_result_data(data: _FieldData) -> str | None:
     if not data.has_real_mesh:
         return "缺少真实网格文件，无法生成结果视图。"
     if not data.has_real_results:
-        return "缺少真实求解场量（FRD），无法生成结果视图。"
+        return "缺少覆盖网格节点的 FRD 最终解帧场量，无法生成结果视图。"
     return None
 
 
@@ -700,99 +732,73 @@ def _style_svg(svg: str) -> str:
     return svg.replace(">", f">{style}", 1).strip()
 
 
-def _parse_nodes(path: Path) -> dict[int, tuple[float, float, float]]:
+def _parse_inp_mesh(
+    path: Path, geometry_type: str
+) -> tuple[dict[int, tuple[float, float, float]], list[_MeshElement]]:
+    """读取适配器平铺 INP，保留求解节点和单元标签及连接顺序。"""
+
+    arities = _INP_ELEMENT_ARITIES.get(geometry_type, {})
     nodes: dict[int, tuple[float, float, float]] = {}
-    active = False
-    for raw in _read_lines(path):
-        line = raw.strip()
-        upper = line.upper()
-        if upper.startswith("*NODE"):
-            active = True
-            continue
-        if active and line.startswith("*"):
-            active = False
-            continue
-        if not active or not line:
-            continue
-        parts = [part.strip() for part in line.split(",")]
-        if len(parts) >= 4:
-            try:
-                nodes[int(parts[0])] = (float(parts[1]), float(parts[2]), float(parts[3]))
-            except ValueError:
+    elements: dict[int, _MeshElement] = {}
+    section = ""
+    element_type = ""
+    pending: list[int] = []
+    with path.open(encoding="utf-8-sig") as stream:
+        for raw in stream:
+            line = raw.strip()
+            if not line or line.startswith("**"):
                 continue
-    return nodes
-
-
-def _parse_elements(path: Path) -> list[tuple[int, ...]]:
-    elements: list[tuple[int, ...]] = []
-    active = False
-    for raw in _read_lines(path):
-        line = raw.strip()
-        upper = line.upper()
-        if upper.startswith("*ELEMENT"):
-            active = True
-            continue
-        if active and line.startswith("*"):
-            active = False
-            continue
-        if not active or not line:
-            continue
-        parts = [part.strip() for part in line.split(",")]
-        if len(parts) >= 3:
-            try:
-                elements.append(tuple(int(part) for part in parts[1:] if part))
-            except ValueError:
+            if line.startswith("*"):
+                if pending:
+                    raise ValueError("INP 单元连接记录不完整。")
+                keyword, *options = [part.strip() for part in line.upper().split(",")]
+                section = keyword
+                if keyword == "*ELEMENT":
+                    element_type = next(
+                        (
+                            value.strip()
+                            for option in options
+                            for key, _, value in [option.partition("=")]
+                            if key.strip() == "TYPE"
+                        ),
+                        "",
+                    )
+                    if element_type not in arities:
+                        raise ValueError("INP 单元类型不支持此几何的视图。")
                 continue
-    return elements
-
-
-def _parse_frd_fields(
-    path: Path,
-) -> tuple[
-    dict[int, tuple[float, float, float]],
-    dict[int, tuple[float, float, float, float, float, float]],
-]:
-    displacements: dict[int, tuple[float, float, float]] = {}
-    stresses: dict[int, tuple[float, float, float, float, float, float]] = {}
-    mode: Optional[str] = None
-    for line in _read_lines(path):
-        if line.startswith(" -4  DISP"):
-            mode = "disp"
-            continue
-        if line.startswith(" -4  STRESS"):
-            mode = "stress"
-            continue
-        if line.startswith(" -4  "):
-            mode = None
-            continue
-        if line.startswith(" -3"):
-            mode = None
-            continue
-        if not line.startswith(" -1") or mode is None:
-            continue
-        parsed = _parse_frd_data_line(line[3:])
-        if parsed is None:
-            continue
-        node_id, values = parsed
-        if mode == "disp" and len(values) >= 4:
-            displacements[node_id] = (values[1], values[2], values[3])
-        if mode == "stress" and len(values) >= 7:
-            stresses[node_id] = (
-                values[1],
-                values[2],
-                values[3],
-                values[4],
-                values[5],
-                values[6],
-            )
-    return displacements, stresses
+            parts = [part.strip() for part in line.rstrip(",").split(",")]
+            if section == "*NODE":
+                label = int(parts[0])
+                if len(parts) != 4 or label <= 0 or label in nodes:
+                    raise ValueError("INP 节点记录无效。")
+                point = (float(parts[1]), float(parts[2]), float(parts[3]))
+                if not all(math.isfinite(value) for value in point):
+                    raise ValueError("INP 节点坐标必须为有限数值。")
+                nodes[label] = point
+            elif section == "*ELEMENT":
+                pending.extend(int(part) for part in parts)
+                if line.endswith(",") and len(pending) < arities[element_type] + 1:
+                    continue
+                label, *connectivity = pending
+                if (
+                    label <= 0
+                    or label in elements
+                    or len(set(connectivity)) != arities[element_type]
+                    or len(connectivity) != arities[element_type]
+                ):
+                    raise ValueError("INP 单元标签或连接不符合单元类型。")
+                elements[label] = _MeshElement(label, element_type, tuple(connectivity))
+                pending = []
+    if pending or any(
+        label not in nodes for element in elements.values() for label in element.nodes
+    ):
+        raise ValueError("INP 单元连接缺少节点。")
+    return nodes, list(elements.values())
 
 
 def _align_vector_field_to_nodes(
     nodes: dict[int, tuple[float, float, float]],
     values: dict[int, tuple[float, float, float]],
-    *,
-    reducer: str,
 ) -> dict[int, tuple[float, float, float]]:
     if not nodes or not values:
         return values
@@ -804,13 +810,10 @@ def _align_vector_field_to_nodes(
         return values
     aligned: dict[int, tuple[float, float, float]] = {}
     for node_id, entries in grouped.items():
-        if reducer == "average":
-            averaged = tuple(
-                sum(entry[index] for entry in entries) / len(entries) for index in range(3)
-            )
-            aligned[node_id] = (averaged[0], averaged[1], averaged[2])
-        else:
-            aligned[node_id] = (entries[0][0], entries[0][1], entries[0][2])
+        averaged = tuple(
+            sum(entry[index] for entry in entries) / len(entries) for index in range(3)
+        )
+        aligned[node_id] = (averaged[0], averaged[1], averaged[2])
     return aligned
 
 
@@ -854,21 +857,6 @@ def _group_derived_field_values(
 
 def _stress_tuple(value: tuple[float, ...]) -> tuple[float, float, float, float, float, float]:
     return cast(tuple[float, float, float, float, float, float], value[:6])
-
-
-def _parse_frd_data_line(text: str) -> tuple[int, list[float]] | None:
-    node_text = text[:10].strip()
-    data_text = text[10:]
-    if node_text.isdigit():
-        node_id = int(node_text)
-    else:
-        match = re.match(r"\s*(\d+)(?=[+-])", text)
-        if not match:
-            return None
-        node_id = int(match.group(1))
-        data_text = text[match.end() :]
-    values = [float(token) for token in _FRD_FLOAT_PATTERN.findall(data_text)]
-    return node_id, [float(node_id), *values]
 
 
 def _solid_box_paths(
@@ -1023,6 +1011,7 @@ def _metric_label(solver_result: dict[str, Any]) -> str:
     predicted = _optional_float(solver_result.get("predicted"))
     reference = _optional_float(solver_result.get("reference"))
     relative_error = _optional_float(solver_result.get("relative_error"))
+    absolute_error = _optional_float(solver_result.get("absolute_error"))
     unit = str(solver_result.get("unit", "")).strip()
     status = (
         "通过"
@@ -1032,8 +1021,10 @@ def _metric_label(solver_result: dict[str, Any]) -> str:
     parts = [f"{quantity}: {_number_text(predicted)} {unit}".strip()]
     if reference is not None:
         parts.append(f"参考值 {_number_text(reference)} {unit}".strip())
-    if relative_error is not None:
-        parts.append(f"误差 {relative_error:.4%}")
+    if absolute_error is not None:
+        parts.append(f"绝对误差 {_number_text(absolute_error)} {unit}".strip())
+    elif relative_error is not None:
+        parts.append(f"相对误差 {relative_error:.4%}")
     parts.append(f"状态 {status}")
     return " · ".join(parts)
 
@@ -1042,13 +1033,6 @@ def _number_text(value: Optional[float]) -> str:
     if value is None:
         return "N/A"
     return f"{value:.6g}"
-
-
-def _read_lines(path: Path) -> list[str]:
-    try:
-        return path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except OSError:
-        return []
 
 
 def _first_existing_path(paths: Sequence[Optional[Path]]) -> Optional[Path]:

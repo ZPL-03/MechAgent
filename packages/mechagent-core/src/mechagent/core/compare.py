@@ -3,22 +3,115 @@
 from __future__ import annotations
 
 import math
+import re
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from mechagent.core.models import GeometryType, LoadType, ModelParams
-from mechagent.core.results import compute_mesh_digest
+from mechagent.core.cad_mesh import (
+    CADStaticBoundaries,
+    DofKey,
+    Vec3,
+    is_cad_solid_model,
+    native_node_matches,
+    prepare_cad_static,
+)
+from mechagent.core.field_sampling import (
+    CommonPoint,
+    CommonPointPlan,
+    CommonPointResult,
+    ElementFieldSampler,
+    ElementPointResult,
+    LocatedPoint,
+    SampledFieldError,
+    locate_common_points,
+    sampled_element_error,
+)
+from mechagent.core.integration_points import (
+    GLOBAL_CARTESIAN,
+    POINT_COORDINATES,
+    POINT_FIELD_UNITS,
+    canonical_point_tensor,
+    finite_value,
+    integration_point_field,
+    point_coordinate_rows,
+    tensor_axes,
+)
+from mechagent.core.models import (
+    BCType,
+    CoordinateSystem,
+    ElementType,
+    GeometryType,
+    LoadType,
+    ModelParams,
+)
+from mechagent.core.models.geometry import CAD_TETRAHEDRA
+from mechagent.core.regions import axial_end_nodes, canonical_region_name
+from mechagent.core.results import (
+    canonical_result_quantity,
+    compute_cad_sampling_digest,
+    compute_mesh_digest,
+)
+from mechagent.core.tetrahedral import tetrahedron_integration_points, tetrahedron_point
+
+ComparisonFieldSource = Literal[
+    "requested_fields",
+    "fields",
+    "mapped_fields",
+    "comparison_fields",
+    "integration_point_fields",
+    "sampled_displacement",
+    "sampled_element_fields",
+]
+SAMPLED_FIELD_SOURCES = frozenset({"sampled_displacement", "sampled_element_fields"})
+_NATIVE_FIELD_SOURCES = {"fields", "integration_point_fields", *SAMPLED_FIELD_SOURCES}
+_GLOBAL_COORDINATE_SYSTEM = CoordinateSystem().model_dump(mode="json")
 
 
-class ComparisonTolerance(BaseModel):
-    """场量差异阈值。"""
+class FieldErrorTolerance(BaseModel):
+    """场量误差满足绝对或相对阈值之一即通过。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    relative: float = Field(ge=0.0)
+    absolute: float = Field(ge=0.0)
+
+    def accepts(self, error: SampledFieldError) -> bool:
+        return error.absolute <= self.absolute or error.relative <= self.relative
+
+
+# 结构静力支承反力的工程对照阈值，机理复现另行使用数值精度阈值。
+SUPPORT_REACTION_TOLERANCE = FieldErrorTolerance(absolute=0.005, relative=0.01)
+
+
+class ComparisonTolerance(FieldErrorTolerance):
+    """使用一组阈值的场量比较及坐标校验。"""
 
     relative: float = Field(default=1.0e-3, ge=0.0)
     absolute: float = Field(default=1.0e-9, ge=0.0)
     coordinate: float = Field(default=1.0e-7, gt=0.0)
+
+
+class SampledElementTolerance(BaseModel):
+    """单元场量的绝对阈值按各自单位指定，坐标阈值使用 mm。"""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    coordinate: float = Field(gt=0.0)
+    stress: FieldErrorTolerance
+    strain: FieldErrorTolerance
+    strain_energy_density: FieldErrorTolerance
+
+    def for_field(self, name: str) -> FieldErrorTolerance:
+        return {
+            "stress": self.stress,
+            "strain": self.strain,
+            "strain_energy_density": self.strain_energy_density,
+        }[name]
 
 
 class FieldComparison(BaseModel):
@@ -29,10 +122,59 @@ class FieldComparison(BaseModel):
     status: Literal["passed", "failed", "unverified", "missing"]
     alignment: str | None = None
     reason: str | None = None
+    unit: str | None = None
     compared_count: int = Field(default=0, ge=0)
     mapping: str | None = None
     left_coverage: float | None = Field(default=None, ge=0.0, le=1.0)
     right_coverage: float | None = Field(default=None, ge=0.0, le=1.0)
+    max_absolute_error: float | None = Field(default=None, ge=0.0)
+    max_relative_error: float | None = Field(default=None, ge=0.0)
+
+
+class _SamplingIdentity(BaseModel):
+    """共同点所在的连续模型和两侧离散模型。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cad_continuum_digest: str | None = None
+    cad_physics_digest: str | None = None
+    left_mesh_digest: str
+    right_mesh_digest: str
+    left_cad_mesh_sha256: str
+    right_cad_mesh_sha256: str
+    left_cad_sampling_digest: str | None = None
+    right_cad_sampling_digest: str | None = None
+    left_element_type: ElementType | None = None
+    right_element_type: ElementType | None = None
+
+
+class PointCoverage(BaseModel):
+    """按分区和物理量统计计划点、两侧有效值和可计算误差的点数。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    planned: int = Field(ge=1)
+    left_valid: int = Field(ge=0)
+    right_valid: int = Field(ge=0)
+    paired: int = Field(ge=0)
+
+
+class _SamplingEvidence(_SamplingIdentity):
+    left_method: str | None = None
+    right_method: str | None = None
+    coverage_by_field: dict[str, dict[str, PointCoverage]] = Field(default_factory=dict)
+
+
+class CommonPointEvidence(_SamplingEvidence):
+    """共同点的节点位移插值记录。"""
+
+    samples: list[CommonPointResult]
+
+
+class ElementSamplingEvidence(_SamplingEvidence):
+    """共同点的容纳单元、各侧原生积分点坐标和场量记录。"""
+
+    samples: list[ElementPointResult]
 
 
 class BackendComparison(BaseModel):
@@ -43,18 +185,24 @@ class BackendComparison(BaseModel):
     status: Literal["passed", "failed", "unverified"]
     left_backend: str
     right_backend: str
-    field_source: Literal["requested_fields", "fields", "mapped_fields", "comparison_fields"] = (
-        "requested_fields"
-    )
+    field_source: ComparisonFieldSource = "requested_fields"
     compared_fields: list[str] = Field(default_factory=list)
     missing_fields: list[str] = Field(default_factory=list)
     unverified_fields: list[str] = Field(default_factory=list)
     alignment: dict[str, str] = Field(default_factory=dict)
     field_results: dict[str, FieldComparison] = Field(default_factory=dict)
-    max_absolute_error: float = Field(default=0.0, ge=0.0)
-    max_relative_error: float = Field(default=0.0, ge=0.0)
-    tolerance: ComparisonTolerance
+    max_absolute_error: float | None = Field(default=0.0, ge=0.0)
+    max_relative_error: float | None = Field(default=0.0, ge=0.0)
+    tolerance: ComparisonTolerance | SampledElementTolerance
     differences: list[dict[str, Any]] = Field(default_factory=list)
+    common_points: CommonPointEvidence | None = None
+    element_samples: ElementSamplingEvidence | None = None
+
+    @model_validator(mode="after")
+    def _validate_sampled_errors(self) -> BackendComparison:
+        if self.field_source == "sampled_element_fields":
+            self.max_absolute_error = self.max_relative_error = None
+        return self
 
 
 class StepFrameComparison(BaseModel):
@@ -83,13 +231,43 @@ class BackendStepComparison(BaseModel):
     status: Literal["passed", "failed", "unverified"]
     left_backend: str
     right_backend: str
-    field_source: Literal["requested_fields", "fields", "mapped_fields", "comparison_fields"]
+    field_source: ComparisonFieldSource
     steps: list[StepFrameComparison] = Field(default_factory=list)
     missing_steps: list[str] = Field(default_factory=list)
     missing_frames: list[str] = Field(default_factory=list)
     unmatched_frames: list[str] = Field(default_factory=list)
     invalid_records: list[str] = Field(default_factory=list)
     reason: str | None = None
+    sampling_issues: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SupportReactionDifference(BaseModel):
+    """同一支承节点和自由度上的反力差。"""
+
+    node: int
+    position_mm: Vec3
+    dof: int = Field(ge=1, le=3)
+    left_n: float
+    right_n: float
+    absolute_error_n: float
+    relative_error: float
+
+
+class SupportReactionComparison(BaseModel):
+    """支承反力比较的覆盖率、差值和判定。"""
+
+    status: Literal["passed", "failed", "unverified"]
+    unit: Literal["N"] = "N"
+    expected_dofs: int
+    compared_dofs: int
+    left_coverage: float
+    right_coverage: float
+    exceeded_dofs: int = 0
+    max_difference: SupportReactionDifference | None = None
+    largest_violation: SupportReactionDifference | None = None
+    reason: str | None = None
+    left_issue: str | None = None
+    right_issue: str | None = None
 
 
 class EquilibriumReport(BaseModel):
@@ -101,6 +279,7 @@ class EquilibriumReport(BaseModel):
     load_types: list[str] = Field(default_factory=list)
     applied_resultant: tuple[float, float, float] | None = None
     reaction_resultant: tuple[float, float, float] | None = None
+    reference_force_n: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     residual: tuple[float, float, float] | None = None
     max_absolute_error: float = Field(default=0.0, ge=0.0)
     max_relative_error: float = Field(default=0.0, ge=0.0)
@@ -124,10 +303,10 @@ def compare_backend_results(
     *,
     left_backend: str,
     right_backend: str,
-    tolerance: ComparisonTolerance | None = None,
-    field_source: Literal[
-        "requested_fields", "fields", "mapped_fields", "comparison_fields"
-    ] = "requested_fields",
+    tolerance: ComparisonTolerance | SampledElementTolerance | None = None,
+    field_source: ComparisonFieldSource = "requested_fields",
+    field_names: frozenset[str] | None = None,
+    sampling: CommonPointPlan | None = None,
 ) -> BackendComparison:
     """比较两个适配器的声明字段或原始场，并保留缺失与误差明细。
 
@@ -137,7 +316,25 @@ def compare_backend_results(
     ``comparison_fields`` 提供。
     """
 
-    selected_tolerance = tolerance or ComparisonTolerance()
+    selected_tolerance = _comparison_tolerance(field_source, tolerance)
+    _check_sampling_selection(field_source, sampling, field_names)
+    if sampling is not None:
+        sample_alignment, early = _prepare_point_sampling(
+            left, right, sampling, require_interior=field_source == "sampled_element_fields"
+        )
+        result = _sampling_comparison(left_backend, right_backend, field_source, selected_tolerance)
+        if sample_alignment is None:
+            result.status, result.differences = early
+            return result
+        point_names = _sampled_field_names(field_source, field_names)
+        return _compare_sampled_points(
+            _final_sample_payload(left, point_names),
+            _final_sample_payload(right, point_names),
+            result,
+            sample_alignment,
+            point_names,
+        )
+    assert isinstance(selected_tolerance, ComparisonTolerance)
     left_digest = left.get("case_digest")
     right_digest = right.get("case_digest")
     left_physical_digest = left.get("physical_case_digest")
@@ -208,8 +405,8 @@ def compare_backend_results(
             tolerance=selected_tolerance,
             differences=contract_mismatches,
         )
-    left_fields = left.get(field_source)
-    right_fields = right.get(field_source)
+    left_fields = _fields_for_comparison(left, field_source)
+    right_fields = _fields_for_comparison(right, field_source)
     if not isinstance(left_fields, dict) or not isinstance(right_fields, dict):
         return BackendComparison(
             status="unverified",
@@ -219,7 +416,10 @@ def compare_backend_results(
             tolerance=selected_tolerance,
             differences=[{"reason": f"{field_source} 缺失"}],
         )
-    names = sorted(set(left_fields) | set(right_fields))
+    names = sorted(
+        field_names if field_names is not None else left_fields.keys() | right_fields.keys()
+    )
+    point_alignment: tuple[dict[str, str], str | None] | None = None
     missing: list[str] = []
     unverified: list[str] = []
     compared: list[str] = []
@@ -236,6 +436,7 @@ def compare_backend_results(
         alignment: str | None = None,
         reason: str | None = None,
         compared_count: int = 0,
+        errors: tuple[float, float] | None = None,
         left_field: dict[str, Any] | None = None,
         right_field: dict[str, Any] | None = None,
     ) -> None:
@@ -248,6 +449,8 @@ def compare_backend_results(
             mapping=mapping,
             left_coverage=_field_coverage(left_field),
             right_coverage=_field_coverage(right_field),
+            max_absolute_error=errors[0] if errors else None,
+            max_relative_error=errors[1] if errors else None,
         )
 
     for name in names:
@@ -277,7 +480,7 @@ def compare_backend_results(
             continue
         field_semantics = _field_semantics_mismatch(left_field, right_field)
         if field_semantics is not None:
-            if field_source in {"fields", "mapped_fields"}:
+            if field_source in _NATIVE_FIELD_SOURCES | {"mapped_fields"}:
                 unverified.append(name)
                 alignments[name] = "unverified"
                 set_field_result(
@@ -314,6 +517,55 @@ def compare_backend_results(
             )
             continue
         location = str(left_field.get("location", ""))
+        if location == "integration_point":
+            if point_alignment is None:
+                point_alignment = _align_integration_points(
+                    left, right, selected_tolerance.coordinate
+                )
+            pairs, point_issue = point_alignment
+            if point_issue is None:
+                quantity = canonical_result_quantity(
+                    str(left_field.get("quantity", name.removesuffix("_ip")))
+                )
+                left_point = _point_values(left_field, quantity)
+                right_point = _point_values(right_field, quantity)
+                if left_point is None or right_point is None:
+                    point_issue = "integration_point_field_semantics_unverified"
+                elif set(left_point) != set(pairs) or set(right_point) != set(pairs.values()):
+                    point_issue = "integration_point_field_coverage_incomplete"
+                else:
+                    alignment = "integration-point-coordinate"
+                    aligned = _compare_aligned_values(
+                        name,
+                        left_point,
+                        right_point,
+                        pairs,
+                        selected_tolerance,
+                        alignment=alignment,
+                    )
+                    if aligned is None or len(aligned[0]) != len(pairs):
+                        point_issue = "integration_point_field_shape_mismatch"
+                    else:
+                        compared.extend(aligned[0])
+                        differences.extend(aligned[1])
+                        max_abs = max(max_abs, aligned[2])
+                        max_rel = max(max_rel, aligned[3])
+                        alignments[name] = alignment
+                        set_field_result(
+                            name,
+                            "failed" if aligned[1] else "passed",
+                            alignment=alignment,
+                            reason="value_difference" if aligned[1] else None,
+                            compared_count=len(pairs),
+                            errors=(aligned[2], aligned[3]),
+                            left_field=left_field,
+                            right_field=right_field,
+                        )
+                        continue
+            unverified.append(name)
+            alignments[name] = "unverified"
+            set_field_result(name, "unverified", alignment="unverified", reason=point_issue)
+            continue
         if location == "element" and left_field.get("location") == right_field.get("location"):
             centroid_pairs = _coordinate_pairs(
                 left,
@@ -381,7 +633,7 @@ def compare_backend_results(
                     right_field=right_field,
                 )
                 continue
-        if location in {"element", "integration_point"} and not _mesh_digests_match(left, right):
+        if location == "element" and not _mesh_digests_match(left, right):
             if not (
                 isinstance(left_field.get("summary"), dict)
                 and isinstance(right_field.get("summary"), dict)
@@ -397,7 +649,7 @@ def compare_backend_results(
                     right_field=right_field,
                 )
                 continue
-        elif location in {"element", "integration_point"}:
+        elif location == "element":
             labels = sorted(set(left_values) | set(right_values))
             exact_values = [
                 (label, label, left_values[label], right_values[label])
@@ -408,7 +660,7 @@ def compare_backend_results(
                 name,
                 exact_values,
                 selected_tolerance,
-                "element-key" if location == "element" else "integration-point-key",
+                "element-key",
             )
             compared.extend(exact_aligned[0])
             differences.extend(exact_aligned[1])
@@ -416,7 +668,7 @@ def compare_backend_results(
             max_rel = max(max_rel, exact_aligned[3])
             missing.extend(f"{name}[{label}]" for label in labels if label not in left_values)
             missing.extend(f"{name}[{label}]" for label in labels if label not in right_values)
-            alignments[name] = "element-key" if location == "element" else "integration-point-key"
+            alignments[name] = "element-key"
             field_missing = any(item.startswith(f"{name}[") for item in missing)
             field_failed = any(item.get("field") == name for item in differences)
             set_field_result(
@@ -498,6 +750,7 @@ def compare_backend_results(
             left_field=left_field,
             right_field=right_field,
             field_name=name,
+            coordinate_tolerance=selected_tolerance.coordinate,
         )
         if (
             line_aligned is not None
@@ -614,7 +867,7 @@ def compare_backend_results(
             ):
                 absolute = abs(left_item - right_item)
                 scale = max(abs(left_item), abs(right_item), selected_tolerance.absolute)
-                relative = absolute / scale
+                relative = absolute / scale if scale else 0.0
                 max_abs = max(max_abs, absolute)
                 max_rel = max(max_rel, relative)
                 if (
@@ -690,10 +943,10 @@ def compare_backend_step_fields(
     *,
     left_backend: str,
     right_backend: str,
-    tolerance: ComparisonTolerance | None = None,
-    field_source: Literal[
-        "requested_fields", "fields", "mapped_fields", "comparison_fields"
-    ] = "mapped_fields",
+    tolerance: ComparisonTolerance | SampledElementTolerance | None = None,
+    field_source: ComparisonFieldSource = "mapped_fields",
+    field_names: frozenset[str] | None = None,
+    sampling: CommonPointPlan | None = None,
 ) -> BackendStepComparison:
     """按分析步和输出帧比较两个结果的字段。
 
@@ -703,8 +956,22 @@ def compare_backend_step_fields(
     帧时比较状态为 ``failed``，避免只比较两侧最后一帧而掩盖不完整结果。
     """
 
+    selected_tolerance = _comparison_tolerance(field_source, tolerance)
+    _check_sampling_selection(field_source, sampling, field_names)
+    if field_source == "comparison_fields":
+        return BackendStepComparison(
+            status="unverified",
+            left_backend=left_backend,
+            right_backend=right_backend,
+            field_source=field_source,
+            reason="comparison_fields 是运行级汇总，没有逐帧字段。",
+        )
+
     left_steps, left_invalid = _step_records(left, field_source)
     right_steps, right_invalid = _step_records(right, field_source)
+    if sampling is not None:
+        left_invalid.extend(_sampling_schedule_issues(left, left_steps, side="left"))
+        right_invalid.extend(_sampling_schedule_issues(right, right_steps, side="right"))
     if not left_steps or not right_steps:
         invalid_records = [*left_invalid, *right_invalid]
         return BackendStepComparison(
@@ -716,7 +983,22 @@ def compare_backend_step_fields(
             reason=("结果帧契约无效。" if invalid_records else "逐步结果缺失，不能进行逐帧比较。"),
         )
 
-    selected_tolerance = tolerance or ComparisonTolerance()
+    alignment = None
+    if sampling is not None:
+        # 网格与点的位置不随分析步变化，所有求解帧复用一次定位结果。
+        alignment, early = _prepare_point_sampling(
+            left, right, sampling, require_interior=field_source == "sampled_element_fields"
+        )
+        if alignment is None:
+            return BackendStepComparison(
+                status="failed" if left_invalid or right_invalid else early[0],
+                left_backend=left_backend,
+                right_backend=right_backend,
+                field_source=field_source,
+                reason=early[1][0]["reason"],
+                sampling_issues=early[1],
+                invalid_records=[*left_invalid, *right_invalid],
+            )
     left_by_key = {record["key"]: record for record in left_steps}
     right_by_key = {record["key"]: record for record in right_steps}
     step_keys = sorted(set(left_by_key) | set(right_by_key))
@@ -743,16 +1025,56 @@ def compare_backend_step_fields(
                 else:
                     missing_frames.append(frame_label)
                 continue
-            left_payload = _step_frame_payload(left, field_source, left_frame["fields"])
-            right_payload = _step_frame_payload(right, field_source, right_frame["fields"])
-            comparison = compare_backend_results(
-                left_payload,
-                right_payload,
-                left_backend=left_backend,
-                right_backend=right_backend,
-                tolerance=selected_tolerance,
-                field_source=field_source,
-            )
+            if (
+                alignment is not None
+                and left_frame.get("frame_role") == right_frame.get("frame_role") == "initial"
+            ):
+                continue
+            left_time = left_frame.get("total_time")
+            right_time = right_frame.get("total_time")
+            if (left_time is None) != (right_time is None):
+                comparison = BackendComparison(
+                    status="unverified",
+                    left_backend=left_backend,
+                    right_backend=right_backend,
+                    field_source=field_source,
+                    tolerance=selected_tolerance,
+                    differences=[{"reason": "frame_time_missing"}],
+                )
+            elif left_time is not None and not _matching_solution_times(left_time, right_time):
+                comparison = BackendComparison(
+                    status="failed",
+                    left_backend=left_backend,
+                    right_backend=right_backend,
+                    field_source=field_source,
+                    tolerance=selected_tolerance,
+                    differences=[
+                        {"reason": "frame_time_mismatch", "left": left_time, "right": right_time}
+                    ],
+                )
+            else:
+                left_payload = _step_frame_payload(left, field_source, left_step, left_frame)
+                right_payload = _step_frame_payload(right, field_source, right_step, right_frame)
+                if alignment is not None:
+                    comparison = _compare_sampled_points(
+                        left_payload,
+                        right_payload,
+                        _sampling_comparison(
+                            left_backend, right_backend, field_source, selected_tolerance
+                        ),
+                        alignment,
+                        _sampled_field_names(field_source, field_names),
+                    )
+                else:
+                    comparison = compare_backend_results(
+                        left_payload,
+                        right_payload,
+                        left_backend=left_backend,
+                        right_backend=right_backend,
+                        tolerance=selected_tolerance,
+                        field_source=field_source,
+                        field_names=field_names,
+                    )
             statuses.append(comparison.status)
             frame_results.append(
                 StepFrameComparison(
@@ -802,6 +1124,7 @@ def _step_records(
     raw_steps = result.get(key)
     if not isinstance(raw_steps, list):
         return [], []
+    native_frames = _native_frame_groups(result)
     records: list[dict[str, Any]] = []
     invalid: list[str] = []
     seen_step_keys: set[str] = set()
@@ -840,10 +1163,10 @@ def _step_records(
                     continue
                 frame_key_value = raw_frame.get("frame_index", frame_index)
                 frame_role = raw_frame.get("frame_role")
-                if frame_role is not None and frame_role not in {"initial", "solution"}:
+                if frame_role is not None and frame_role not in ("initial", "solution"):
                     invalid.append(f"{step_key}[{frame_index}]:未知帧语义 {frame_role!r}")
                     continue
-                if not isinstance(frame_key_value, int) or frame_key_value < 0:
+                if type(frame_key_value) is not int or frame_key_value < 0:
                     invalid.append(f"{step_key}[{frame_index}]:frame_index 必须是非负整数")
                     continue
                 frame_key = "initial" if frame_role == "initial" else str(frame_key_value)
@@ -851,24 +1174,74 @@ def _step_records(
                     invalid.append(f"{step_key}[{frame_key}]:帧标识重复")
                     continue
                 seen_frame_keys.add(frame_key)
+                # 梁中心线重建只能使用同一输出帧的位移向量。
+                native_key = raw_step.get("step_name") or raw_step.get("step_index")
+                if not isinstance(native_key, (str, int)) or isinstance(native_key, bool):
+                    native_key = step_id if isinstance(step_id, str) else sequence
+                keys = (native_key, step_id, sequence)
+                candidates = _native_candidates(native_frames, keys, frame_key_value)
+                if field_source in SAMPLED_FIELD_SOURCES:
+                    # 名称和序号都是别名；同一个求解帧只能有一条原生记录。
+                    unique = [row for group in candidates for row in group]
+                    native = unique[0] if len(unique) == 1 else None
+                else:
+                    native = next((group[0] for group in candidates if len(group) == 1), None)
+                time = raw_frame.get("total_time")
+                if time is not None and (
+                    type(time) not in (int, float) or not math.isfinite(time) or time < 0.0
+                ):
+                    invalid.append(f"{step_key}[{frame_key}]:total_time 必须是非负有限数")
+                    continue
+                if (
+                    field_source in SAMPLED_FIELD_SOURCES
+                    and frame_role == "solution"
+                    and (
+                        native is None
+                        or native.get("total_time") != time
+                        or native.get("frame_role") != frame_role
+                    )
+                ):
+                    invalid.append(f"{step_key}[{frame_key}]:采样场的原生帧身份缺失或不一致")
+                    continue
                 fields_key = "mapped_fields" if field_source == "mapped_fields" else "fields"
-                frame_fields = raw_frame.get(fields_key)
+                if field_source in _NATIVE_FIELD_SOURCES:
+                    frame_fields = (
+                        {name: field for name, field in native.items() if isinstance(field, dict)}
+                        if native is not None
+                        else None
+                    )
+                else:
+                    frame_fields = raw_frame.get(fields_key)
                 if not isinstance(frame_fields, dict):
-                    invalid.append(f"{step_key}[{frame_key}]:字段记录必须是对象")
+                    reason = (
+                        "原生场缺失"
+                        if field_source in _NATIVE_FIELD_SOURCES
+                        else "字段记录必须是对象"
+                    )
+                    invalid.append(f"{step_key}[{frame_key}]:{reason}")
                     continue
                 frames.append(
                     {
                         "key": frame_key,
-                        "frame_index": frame_key_value
-                        if isinstance(frame_key_value, int)
-                        else None,
-                        "frame_role": frame_role if isinstance(frame_role, str) else None,
+                        "frame_index": frame_key_value,
+                        "frame_role": frame_role,
                         "fields": frame_fields,
+                        "native_displacement": native.get("displacement") if native else None,
+                        "point_coordinates": (
+                            native.get(POINT_COORDINATES)
+                            if native and native.get("total_time") == time
+                            else None
+                        ),
+                        "total_time": time,
                     }
                 )
         else:
             fields_key = "mapped_fields" if field_source == "mapped_fields" else "fields"
-            step_fields = raw_step.get(fields_key)
+            # 只有单步兼容表示可以引用运行级最终场。
+            final_fields = result.get("fields") if len(raw_steps) == 1 else None
+            step_fields = (
+                final_fields if field_source in _NATIVE_FIELD_SOURCES else raw_step.get(fields_key)
+            )
             if not isinstance(step_fields, dict):
                 invalid.append(f"{step_key}[final]:字段记录必须是对象")
                 continue
@@ -878,6 +1251,9 @@ def _step_records(
                     "frame_index": None,
                     "frame_role": "solution",
                     "fields": step_fields,
+                    "native_displacement": final_fields.get("displacement")
+                    if isinstance(final_fields, dict)
+                    else None,
                 }
             )
         records.append(
@@ -891,10 +1267,48 @@ def _step_records(
     return records, invalid
 
 
+def _native_frame_groups(
+    result: dict[str, Any],
+) -> dict[tuple[str | int, int], list[dict[str, Any]]]:
+    frames = result.get("field_history")
+    if not isinstance(frames, list):
+        return {}
+    indexed: dict[tuple[str | int, int], list[dict[str, Any]]] = {}
+    for frame in frames:
+        if not isinstance(frame, dict):
+            continue
+        step = frame.get("step_name") or frame.get("step_index")
+        increment = frame.get("frame_index")
+        if not isinstance(step, (str, int)) or isinstance(step, bool) or type(increment) is not int:
+            continue
+        indexed.setdefault((step, increment), []).append(frame)
+    return indexed
+
+
+def _native_candidates(
+    frames: dict[tuple[str | int, int], list[dict[str, Any]]],
+    step_keys: tuple[object, ...],
+    increment: int,
+) -> list[list[dict[str, Any]]]:
+    keys = dict.fromkeys(
+        key for key in step_keys if isinstance(key, (str, int)) and not isinstance(key, bool)
+    )
+    return [frames[(key, increment)] for key in keys if (key, increment) in frames]
+
+
+def _native_frames(result: dict[str, Any]) -> dict[tuple[str | int, int], dict[str, Any]]:
+    """索引可唯一定位的原生帧；歧义记录不能参与场对齐。"""
+
+    return {key: rows[0] for key, rows in _native_frame_groups(result).items() if len(rows) == 1}
+
+
 def _step_frame_payload(
-    result: dict[str, Any], field_source: str, fields: dict[str, Any]
+    result: dict[str, Any],
+    field_source: str,
+    step: dict[str, Any],
+    frame: dict[str, Any],
 ) -> dict[str, Any]:
-    payload = {
+    payload: dict[str, Any] = {
         key: result[key]
         for key in (
             "case_digest",
@@ -905,13 +1319,737 @@ def _step_frame_payload(
             "nodes",
             "mesh_nodes",
             "elements",
+            "element_types",
             "element_centroids",
-            "fields",
+            "cad_mesh_sha256",
         )
         if key in result
     }
-    payload[field_source] = fields
+    if field_source in _NATIVE_FIELD_SOURCES:
+        # 点坐标和数值必须来自同一原生帧，帧时间不一致时不保留坐标证据。
+        payload["fields"] = {
+            key: value for key, value in frame["fields"].items() if key != POINT_COORDINATES
+        }
+    else:
+        payload[field_source] = frame["fields"]
+        payload["fields"] = {"displacement": frame.get("native_displacement")}
+    if frame.get("point_coordinates") is not None:
+        payload["fields"][POINT_COORDINATES] = frame["point_coordinates"]
+    payload["step_results"] = [
+        {"step_id": step["step_id"], "sequence": step["sequence"], "frames": [frame]}
+    ]
     return payload
+
+
+def _fields_for_comparison(result: dict[str, Any], source: str) -> Any:
+    if source == "fields" and isinstance(result.get("fields"), dict):
+        return {
+            name: field for name, field in result["fields"].items() if name != POINT_COORDINATES
+        }
+    if source != "integration_point_fields":
+        return result.get(source)
+    fields = result.get("fields")
+    if not isinstance(fields, dict):
+        return None
+    point_fields = {name: integration_point_field(fields, name) for name in POINT_FIELD_UNITS}
+    return point_fields if POINT_COORDINATES in fields or any(point_fields.values()) else {}
+
+
+def _matching_solution_times(left: float, right: float) -> bool:
+    # 两侧帧时间使用各自的原生舍入精度，比较采用同一阈值。
+    return math.isclose(left, right, rel_tol=1.0e-7, abs_tol=1.0e-12)
+
+
+def _solution_frame_identity(result: dict[str, Any]) -> tuple[str, int, int, float] | None:
+    steps = result.get("step_results")
+    if not isinstance(steps, list) or not steps or not isinstance(steps[-1], dict):
+        return None
+    step = steps[-1]
+    frames = step.get("frames")
+    if not isinstance(frames, list) or not frames or not isinstance(frames[-1], dict):
+        return None
+    frame = frames[-1]
+    name, sequence = step.get("step_id"), step.get("sequence")
+    index, time = frame.get("frame_index"), frame.get("total_time")
+    if (
+        not isinstance(name, str)
+        or not name
+        or type(sequence) is not int
+        or sequence < 1
+        or type(index) is not int
+        or index < 1
+        or frame.get("frame_role") != "solution"
+        or not finite_value(time)
+        or time < 0.0
+    ):
+        return None
+    return name, sequence, index, time
+
+
+def _point_mesh(
+    result: dict[str, Any],
+) -> tuple[dict[str, tuple[float, float, float]], dict[str, tuple[str, ...]]] | None:
+    """校验每侧网格指纹；求解器坐标输出精度不同，跨侧坐标单独比对。"""
+
+    raw_nodes = result.get("nodes") or result.get("mesh_nodes")
+    elements = result.get("elements")
+    types = result.get("element_types")
+    if not isinstance(raw_nodes, dict) or not isinstance(elements, dict) or not elements:
+        return None
+    nodes = _strict_xyz(raw_nodes)
+    if nodes is None or not isinstance(types, dict) or set(types) != set(elements):
+        return None
+    cell_types = (
+        set(types.values()) if all(isinstance(kind, str) for kind in types.values()) else set()
+    )
+    family = next((kind for kind in CAD_TETRAHEDRA if cell_types == {kind.value}), None)
+    if family is None:
+        return None
+    arity = 10 if family.value == "C3D10" else 4
+    connectivity: dict[str, tuple[str, ...]] = {}
+    for label, row in elements.items():
+        if not isinstance(label, str) or re.fullmatch(r"[1-9][0-9]*", label) is None:
+            return None
+        if not isinstance(row, (list, tuple)) or len(row) != arity:
+            return None
+        if any(type(node) not in (int, str) for node in row):
+            return None
+        ids = tuple(str(node) for node in row)
+        if len(set(ids)) != arity or any(node not in nodes for node in ids):
+            return None
+        connectivity[label] = ids
+    digest = compute_mesh_digest(result)
+    return (nodes, connectivity) if digest and digest == result.get("mesh_digest") else None
+
+
+@dataclass(frozen=True)
+class _PointAlignment:
+    plan: CommonPointPlan
+    left: tuple[LocatedPoint, ...]
+    right: tuple[LocatedPoint, ...]
+    identity: _SamplingIdentity
+    families: tuple[ElementType, ElementType]
+
+    def methods(self, *, displacement: bool) -> tuple[str, str]:
+        linear, quadratic = (
+            ("c3d4-barycentric", "c3d10-isoparametric")
+            if displacement
+            else ("c3d4-piecewise-constant-ip1", "c3d10-reference-linear-from-four-native-points")
+        )
+        left, right = self.families
+        return (
+            linear if left is ElementType.C3D4 else quadratic,
+            linear if right is ElementType.C3D4 else quadratic,
+        )
+
+
+def _comparison_tolerance(
+    source: ComparisonFieldSource,
+    tolerance: ComparisonTolerance | SampledElementTolerance | None,
+) -> ComparisonTolerance | SampledElementTolerance:
+    if source == "sampled_element_fields":
+        if not isinstance(tolerance, SampledElementTolerance):
+            raise ValueError("sampled_element_fields 需要按物理量指定容差。")
+        return tolerance
+    if isinstance(tolerance, SampledElementTolerance):
+        raise ValueError("SampledElementTolerance 只适用于 sampled_element_fields。")
+    return tolerance or ComparisonTolerance()
+
+
+def _check_sampling_selection(
+    source: ComparisonFieldSource, plan: CommonPointPlan | None, names: frozenset[str] | None
+) -> None:
+    if (source in SAMPLED_FIELD_SOURCES) != (plan is not None):
+        raise ValueError("共同点场源必须与共同采样点集一同指定。")
+    if source == "sampled_displacement" and names not in (None, frozenset({"displacement"})):
+        raise ValueError("共同点位移只接受 displacement。")
+    if (
+        source == "sampled_element_fields"
+        and names is not None
+        and (not names or not names <= POINT_FIELD_UNITS.keys())
+    ):
+        raise ValueError("共同点单元场只接受应力、应变和应变能密度。")
+
+
+def _sampled_field_names(
+    source: ComparisonFieldSource, names: frozenset[str] | None
+) -> tuple[str, ...]:
+    if source == "sampled_displacement":
+        return ("displacement",)
+    return tuple(name for name in POINT_FIELD_UNITS if names is None or name in names)
+
+
+def _prepare_point_sampling(
+    left: dict[str, Any], right: dict[str, Any], plan: CommonPointPlan, *, require_interior: bool
+) -> tuple[
+    _PointAlignment | None,
+    tuple[Literal["failed", "unverified"], list[dict[str, Any]]],
+]:
+    meshes, early = _prepare_sampling_meshes(left, right)
+    if meshes is None:
+        return None, early
+    located = []
+    for side, mesh in (("left", meshes.left), ("right", meshes.right)):
+        try:
+            located.append(
+                locate_common_points(
+                    plan, mesh.nodes, mesh.elements, mesh.parts, require_interior=require_interior
+                )
+            )
+        except (ArithmeticError, ValueError) as exc:
+            return None, (
+                "unverified",
+                [{"reason": "sampling_mesh_invalid", "side": side, "detail": str(exc)}],
+            )
+    return _PointAlignment(
+        plan, located[0], located[1], meshes.identity, (meshes.left.family, meshes.right.family)
+    ), early
+
+
+@dataclass(frozen=True)
+class _SamplingMesh:
+    nodes: dict[str, tuple[float, float, float]]
+    elements: dict[str, tuple[str, ...]]
+    parts: dict[str, str]
+    family: ElementType
+
+
+@dataclass(frozen=True)
+class _SamplingMeshes:
+    """独立核对网格证据后才进入共同点定位或整网格传递。"""
+
+    left: _SamplingMesh
+    right: _SamplingMesh
+    identity: _SamplingIdentity
+
+
+def _prepare_sampling_meshes(
+    left: dict[str, Any], right: dict[str, Any]
+) -> tuple[_SamplingMeshes | None, tuple[Literal["failed", "unverified"], list[dict[str, Any]]]]:
+    if mismatches := _result_contract_mismatches(left, right):
+        return None, ("failed", mismatches)
+    identity = left.get("cad_continuum_digest")
+    if not all(_is_sha256(run.get("cad_continuum_digest")) for run in (left, right)):
+        return None, ("unverified", [{"reason": "cad_continuum_identity_missing"}])
+    if any(
+        "cad_physics_digest" in run and not _is_sha256(run["cad_physics_digest"])
+        for run in (left, right)
+    ):
+        return None, ("unverified", [{"reason": "cad_physics_identity_invalid"}])
+    physics: str | None = None
+    if all("cad_physics_digest" in run for run in (left, right)):
+        physics = left["cad_physics_digest"]
+        if physics != right["cad_physics_digest"]:
+            return None, ("failed", [{"reason": "cad_physics_digest_mismatch"}])
+    common_continuum = identity == right["cad_continuum_digest"]
+    if physics is None and not common_continuum:
+        return None, ("failed", [{"reason": "cad_continuum_digest_mismatch"}])
+    units = left.get("units")
+    if (
+        not isinstance(units, dict)
+        or units.get("length") != "mm"
+        or left.get("coordinate_system") != _GLOBAL_COORDINATE_SYSTEM
+    ):
+        return None, ("unverified", [{"reason": "sampling_coordinates_unverified"}])
+
+    prepared: list[_SamplingMesh] = []
+    for side, run in (("left", left), ("right", right)):
+        try:
+            mesh = _point_mesh(run)
+            parts = run.get("cad_element_parts")
+            if (
+                run.get("success") is not True
+                or mesh is None
+                or not _is_sha256(run.get("cad_mesh_sha256"))
+                or ("cad_physics_digest" in run and not _is_sha256(run.get("physical_case_digest")))
+                or not isinstance(parts, dict)
+                or parts.keys() != mesh[1].keys()
+                or not all(isinstance(part, str) and part for part in parts.values())
+                or run.get("cad_sampling_digest") != compute_cad_sampling_digest(run)
+            ):
+                return None, ("unverified", [{"reason": "sampling_mesh_unverified", "side": side}])
+            element = next(iter(mesh[1]))
+            prepared.append(_SamplingMesh(*mesh, parts, ElementType(run["element_types"][element])))
+        except (ArithmeticError, TypeError, ValueError) as exc:
+            return None, (
+                "unverified",
+                [{"reason": "sampling_mesh_invalid", "side": side, "detail": str(exc)}],
+            )
+    a, b = prepared
+    if set(a.parts.values()) != set(b.parts.values()):
+        return None, ("failed", [{"reason": "sampling_mesh_parts_mismatch"}])
+    # 同族摘要包含单元类型，不能同时标识两份不同单元族的求解输入。
+    if a.family != b.family and (physics is None or common_continuum):
+        return None, ("failed", [{"reason": "sampling_element_family_mismatch"}])
+    return _SamplingMeshes(
+        a,
+        b,
+        _SamplingIdentity(
+            cad_continuum_digest=identity if common_continuum else None,
+            cad_physics_digest=physics,
+            left_mesh_digest=left["mesh_digest"],
+            right_mesh_digest=right["mesh_digest"],
+            left_cad_mesh_sha256=left["cad_mesh_sha256"],
+            right_cad_mesh_sha256=right["cad_mesh_sha256"],
+            left_cad_sampling_digest=left["cad_sampling_digest"],
+            right_cad_sampling_digest=right["cad_sampling_digest"],
+            left_element_type=a.family,
+            right_element_type=b.family,
+        ),
+    ), ("unverified", [])
+
+
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _declared_sampling_steps(result: dict[str, Any]) -> dict[int, str] | None:
+    declared = result.get("load_steps")
+    if not isinstance(declared, list) or not declared:
+        return None
+    expected: dict[int, str] = {}
+    for step in declared:
+        if (
+            not isinstance(step, dict)
+            or not isinstance(step.get("step_id"), str)
+            or not step["step_id"]
+            or type(step.get("sequence")) is not int
+            or step["sequence"] in expected
+            or type(step.get("increments")) is not int
+            or step["increments"] != 1
+        ):
+            return None
+        expected[step["sequence"]] = step["step_id"]
+    if expected.keys() != set(range(1, len(declared) + 1)) or len(set(expected.values())) != len(
+        declared
+    ):
+        return None
+    return expected
+
+
+def _sampling_schedule_issues(
+    result: dict[str, Any], records: list[dict[str, Any]], *, side: str
+) -> list[str]:
+    """单增量静力案例的每个声明步都必须存在求解帧。"""
+
+    expected = _declared_sampling_steps(result)
+    if expected is None:
+        return [f"{side}:采样需要声明完整的单增量分析步"]
+    actual = {(step["sequence"], step["step_id"]) for step in records}
+    if expected.items() != actual or len(expected) != len(records):
+        return [f"{side}:求解步与分析步计划不一致"]
+    return [
+        f"{side}:{step['key']}:需要一个编号为 1 的求解帧"
+        for step in records
+        if [frame["frame_index"] for frame in step["frames"] if frame["frame_role"] == "solution"]
+        != [1]
+    ]
+
+
+def _final_sample_payload(result: dict[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
+    """运行级采样要求最终场和同一原生求解帧一致。"""
+
+    identity = _solution_frame_identity(result)
+    if identity is None:
+        return {}
+    name, sequence, increment, time = identity
+    expected = _declared_sampling_steps(result)
+    if (
+        expected is None
+        or sequence != len(expected)
+        or expected[sequence] != name
+        or increment != 1
+    ):
+        return {}
+    candidates = _native_candidates(_native_frame_groups(result), (name, sequence), increment)
+    frames = [row for group in candidates for row in group]
+    frame = frames[0] if len(frames) == 1 else None
+    fields = result.get("fields")
+    if (
+        frame is None
+        or frame.get("frame_role") != "solution"
+        or frame.get("total_time") != time
+        or not isinstance(fields, dict)
+    ):
+        return {}
+    if names == ("displacement",):
+        return result if frame.get("displacement") == fields.get("displacement") else {}
+    if frame.get(POINT_COORDINATES) != fields.get(POINT_COORDINATES) or any(
+        integration_point_field(frame, quantity) != integration_point_field(fields, quantity)
+        for quantity in names
+    ):
+        return {}
+    return result
+
+
+def _sampling_comparison(
+    left_backend: str,
+    right_backend: str,
+    source: ComparisonFieldSource,
+    tolerance: ComparisonTolerance | SampledElementTolerance,
+) -> BackendComparison:
+    return BackendComparison(
+        status="unverified",
+        left_backend=left_backend,
+        right_backend=right_backend,
+        field_source=source,
+        tolerance=tolerance,
+    )
+
+
+def _compare_sampled_points(
+    left: dict[str, Any],
+    right: dict[str, Any],
+    result: BackendComparison,
+    alignment: _PointAlignment,
+    names: tuple[str, ...],
+) -> BackendComparison:
+    left_frame, right_frame = _solution_frame_identity(left), _solution_frame_identity(right)
+    if left_frame is None or right_frame is None:
+        result.differences = [{"reason": "sampling_solution_frame_unverified"}]
+        return result
+    if left_frame[:3] != right_frame[:3] or not _matching_solution_times(
+        left_frame[3], right_frame[3]
+    ):
+        result.status = "failed"
+        result.differences = [{"reason": "sampling_solution_frame_mismatch"}]
+        return result
+
+    if isinstance(result.tolerance, SampledElementTolerance):
+        return _compare_sampled_elements(left, right, result, alignment, result.tolerance, names)
+    return _compare_sampled_displacement(left, right, result, alignment, result.tolerance)
+
+
+def _point_coverage(
+    points: Iterable[tuple[CommonPoint, bool, bool, bool]],
+) -> dict[str, PointCoverage]:
+    counters: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+    for point, left_valid, right_valid, paired in points:
+        counts = counters[point.part_id]
+        counts[0] += 1
+        counts[1] += left_valid
+        counts[2] += right_valid
+        counts[3] += paired
+    return {
+        part: PointCoverage(planned=total, left_valid=left, right_valid=right, paired=paired)
+        for part, (total, left, right, paired) in counters.items()
+    }
+
+
+def _compare_sampled_displacement(
+    left: dict[str, Any],
+    right: dict[str, Any],
+    result: BackendComparison,
+    alignment: _PointAlignment,
+    tolerance: ComparisonTolerance,
+) -> BackendComparison:
+    name = "displacement"
+    samples: list[CommonPointResult] = []
+    reason: str | None = None
+    left_field, right_field = (payload["fields"].get(name) for payload in (left, right))
+    for point, left_point, right_point in zip(
+        alignment.plan.points, alignment.left, alignment.right, strict=True
+    ):
+        a, b = left_point.evaluate(left_field), right_point.evaluate(right_field)
+        sample = CommonPointResult(point=point, left=a, right=b)
+        if a.value_mm is not None and b.value_mm is not None:
+            absolute = math.dist(a.value_mm, b.value_mm)
+            scale = max(math.hypot(*a.value_mm), math.hypot(*b.value_mm))
+            relative = absolute / scale if scale else 0.0
+            if not math.isfinite(absolute) or not math.isfinite(scale):
+                reason = "sampling_non_finite_error"
+                result.differences.append({"reason": reason, "point": point.point_id})
+            else:
+                sample.absolute_error_mm, sample.relative_error = absolute, relative
+                if absolute > tolerance.absolute and relative > tolerance.relative:
+                    reason = reason or "sampled_value_difference"
+                    result.differences.append(
+                        {
+                            "field": name,
+                            "label": point.point_id,
+                            "reason": "sampled_value_difference",
+                            "absolute_error": absolute,
+                            "relative_error": relative,
+                        }
+                    )
+        samples.append(sample)
+    coverage = _point_coverage(
+        (
+            sample.point,
+            sample.left.value_mm is not None,
+            sample.right.value_mm is not None,
+            sample.absolute_error_mm is not None,
+        )
+        for sample in samples
+    )
+    target = len(samples)
+    compared = sum(part.paired for part in coverage.values())
+    max_absolute = max((sample.absolute_error_mm or 0.0 for sample in samples), default=0.0)
+    max_relative = max((sample.relative_error or 0.0 for sample in samples), default=0.0)
+    left_method, right_method = alignment.methods(displacement=True)
+    mapping = left_method if left_method == right_method else "mixed-tetrahedral"
+    status: Literal["failed", "passed", "unverified"] = (
+        "failed" if result.differences else "passed" if compared == target else "unverified"
+    )
+    result.status = status
+    result.alignment = {name: mapping}
+    result.max_absolute_error, result.max_relative_error = max_absolute, max_relative
+    result.compared_fields = [name] if compared else []
+    result.unverified_fields = [name] if compared < target else []
+    result.field_results = {
+        name: FieldComparison(
+            status=status,
+            alignment=mapping,
+            mapping=mapping,
+            unit="mm",
+            reason=reason or ("sampling_coverage_incomplete" if compared < target else None),
+            compared_count=compared,
+            left_coverage=sum(part.left_valid for part in coverage.values()) / target,
+            right_coverage=sum(part.right_valid for part in coverage.values()) / target,
+            max_absolute_error=max_absolute if compared else None,
+            max_relative_error=max_relative if compared else None,
+        )
+    }
+    result.common_points = CommonPointEvidence(
+        samples=samples,
+        left_method=left_method,
+        right_method=right_method,
+        coverage_by_field={name: coverage},
+        **alignment.identity.model_dump(),
+    )
+    return result
+
+
+def _compare_sampled_elements(
+    left: dict[str, Any],
+    right: dict[str, Any],
+    result: BackendComparison,
+    alignment: _PointAlignment,
+    tolerance: SampledElementTolerance,
+    names: tuple[str, ...],
+) -> BackendComparison:
+    left_sampler = ElementFieldSampler(left["fields"], names, tolerance.coordinate)
+    right_sampler = ElementFieldSampler(right["fields"], names, tolerance.coordinate)
+    thresholds = {name: tolerance.for_field(name) for name in names}
+    failed: dict[str, str] = {}
+    samples: list[ElementPointResult] = []
+    for point, left_point, right_point in zip(
+        alignment.plan.points, alignment.left, alignment.right, strict=True
+    ):
+        a, b = left_sampler.evaluate(left_point), right_sampler.evaluate(right_point)
+        sample = ElementPointResult(point=point, left=a, right=b)
+        for name, threshold in thresholds.items():
+            if name not in a.values or name not in b.values:
+                continue
+            try:
+                error = sampled_element_error(a.values[name], b.values[name])
+            except ValueError as exc:
+                failed[name] = "sampling_non_finite_error"
+                result.differences.append(
+                    {
+                        "field": name,
+                        "label": point.point_id,
+                        "reason": failed[name],
+                        "detail": str(exc),
+                    }
+                )
+                continue
+            sample.errors[name] = error
+            if not threshold.accepts(error):
+                failed.setdefault(name, "sampled_value_difference")
+                result.differences.append(
+                    {
+                        "field": name,
+                        "label": point.point_id,
+                        "reason": "sampled_value_difference",
+                        "absolute_error": error.absolute,
+                        "relative_error": error.relative,
+                    }
+                )
+        samples.append(sample)
+
+    total = len(samples)
+    left_method, right_method = alignment.methods(displacement=False)
+    mapping = left_method if left_method == right_method else "mixed-tetrahedral"
+    coverage_by_field = {}
+    for name in names:
+        coverage = _point_coverage(
+            (
+                sample.point,
+                name in sample.left.values,
+                name in sample.right.values,
+                name in sample.errors,
+            )
+            for sample in samples
+        )
+        coverage_by_field[name] = coverage
+        errors = [sample.errors[name] for sample in samples if name in sample.errors]
+        if errors:
+            result.compared_fields.append(name)
+        if len(errors) < total:
+            result.unverified_fields.append(name)
+        result.alignment[name] = mapping
+        result.field_results[name] = FieldComparison(
+            status="failed"
+            if name in failed
+            else "unverified"
+            if len(errors) < total
+            else "passed",
+            unit=POINT_FIELD_UNITS[name],
+            mapping=mapping,
+            alignment=mapping,
+            reason=failed.get(name)
+            or ("sampling_coverage_incomplete" if len(errors) < total else None),
+            compared_count=len(errors),
+            left_coverage=sum(part.left_valid for part in coverage.values()) / total,
+            right_coverage=sum(part.right_valid for part in coverage.values()) / total,
+            max_absolute_error=max((error.absolute for error in errors), default=None),
+            max_relative_error=max((error.relative for error in errors), default=None),
+        )
+    result.status = "failed" if failed else "unverified" if result.unverified_fields else "passed"
+    result.element_samples = ElementSamplingEvidence(
+        samples=samples,
+        left_method=left_method,
+        right_method=right_method,
+        coverage_by_field=coverage_by_field,
+        **alignment.identity.model_dump(),
+    )
+    return result
+
+
+def _strict_xyz(raw: Any) -> dict[str, tuple[float, float, float]] | None:
+    if not isinstance(raw, dict) or not raw:
+        return None
+    result: dict[str, tuple[float, float, float]] = {}
+    for label, point in raw.items():
+        if (
+            not isinstance(label, str)
+            or not isinstance(point, (list, tuple))
+            or len(point) != 3
+            or not all(finite_value(component) for component in point)
+        ):
+            return None
+        result[label] = (float(point[0]), float(point[1]), float(point[2]))
+    return result
+
+
+def _native_point_coordinates(
+    result: dict[str, Any],
+) -> dict[str, tuple[float, float, float]] | None:
+    fields = result.get("fields")
+    field = fields.get(POINT_COORDINATES) if isinstance(fields, dict) else None
+    values = point_coordinate_rows(field)
+    if values is None:
+        return None
+    history = result.get("field_history")
+    if history is not None:
+        identity = _solution_frame_identity(result)
+        if not identity or not isinstance(history, list) or not history:
+            return None
+        name, sequence, increment, time = identity
+        native = _native_frames(result)
+        final_frame = native.get((name, increment)) or native.get((sequence, increment))
+        if (
+            final_frame is None
+            or final_frame.get("frame_role") != "solution"
+            or final_frame.get("total_time") != time
+            or final_frame.get(POINT_COORDINATES) != field
+        ):
+            return None
+    return _strict_xyz(values)
+
+
+def _align_integration_points(
+    left: dict[str, Any], right: dict[str, Any], coordinate_tolerance: float
+) -> tuple[dict[str, str], str | None]:
+    """只对齐同一物理案例、求解帧和四面体网格的实际积分点。"""
+
+    physical_digest = left.get("physical_case_digest")
+    if (
+        not isinstance(physical_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", physical_digest) is None
+        or physical_digest != right.get("physical_case_digest")
+    ):
+        return {}, "integration_point_physical_identity_missing"
+    left_identity, right_identity = _solution_frame_identity(left), _solution_frame_identity(right)
+    if left_identity is None or right_identity is None:
+        return {}, "integration_point_frame_identity_missing"
+    if left_identity[:3] != right_identity[:3] or not _matching_solution_times(
+        left_identity[3], right_identity[3]
+    ):
+        return {}, "integration_point_frame_mismatch"
+    if left.get("coordinate_system") != _GLOBAL_COORDINATE_SYSTEM:
+        return {}, "integration_point_global_coordinates_unverified"
+    left_mesh, right_mesh = _point_mesh(left), _point_mesh(right)
+    if left_mesh is None or right_mesh is None:
+        quadratic = any(
+            isinstance(types, dict) and "C3D10" in types.values()
+            for types in (left.get("element_types"), right.get("element_types"))
+        )
+        return {}, (
+            "integration_point_c3d10_mesh_unverified"
+            if quadratic
+            else "integration_point_c3d4_mesh_unverified"
+        )
+    left_nodes, elements = left_mesh
+    right_nodes, right_elements = right_mesh
+    if (
+        elements != right_elements
+        or set(left_nodes) != set(right_nodes)
+        or left.get("cad_mesh_sha256") != right.get("cad_mesh_sha256")
+        or any(
+            math.dist(point, right_nodes[label]) > coordinate_tolerance
+            for label, point in left_nodes.items()
+        )
+    ):
+        return {}, "integration_point_mesh_mismatch"
+    left_xyz, right_xyz = _native_point_coordinates(left), _native_point_coordinates(right)
+    if left_xyz is None or right_xyz is None:
+        return {}, "integration_point_native_coordinates_missing"
+    native_reference = tetrahedron_integration_points(len(next(iter(elements.values()))))
+    labels = {
+        f"{element}@ip{i}" for element in elements for i in range(1, len(native_reference) + 1)
+    }
+    if set(left_xyz) != labels or set(right_xyz) != labels:
+        return {}, "integration_point_coordinate_coverage_incomplete"
+    for element, connectivity in elements.items():
+        left_cell, right_cell = (
+            [nodes[node] for node in connectivity] for nodes in (left_nodes, right_nodes)
+        )
+        for index, weights in enumerate(native_reference, start=1):
+            label = f"{element}@ip{index}"
+            if (
+                math.dist(left_xyz[label], right_xyz[label]) > coordinate_tolerance
+                or math.dist(left_xyz[label], tetrahedron_point(left_cell, weights))
+                > coordinate_tolerance
+                or math.dist(right_xyz[label], tetrahedron_point(right_cell, weights))
+                > coordinate_tolerance
+            ):
+                return {}, "integration_point_coordinate_mismatch"
+    return {label: label for label in sorted(labels)}, None
+
+
+def _point_values(field: dict[str, Any], quantity: str) -> dict[str, Any] | None:
+    if quantity not in POINT_FIELD_UNITS or field.get("unit") != POINT_FIELD_UNITS[quantity]:
+        return None
+    if field.get("basis") != GLOBAL_CARTESIAN:
+        return None
+    if quantity != "strain_energy_density":
+        selector = field.get("selector", "vector")
+        if selector == "vector":
+            canonical = canonical_point_tensor(field, quantity)
+            return canonical["values"] if canonical else None
+        if not isinstance(selector, str) or (
+            tensor_axes(selector.strip(), quantity) is None
+            and selector
+            not in {"trace", "magnitude", "mises", "tresca", "max_principal", "min_principal"}
+        ):
+            return None
+    # 标量请求场由原生分量推导；剪应变要求统一的张量定义。
+    if quantity == "strain" and field.get("shear_convention") != "tensor":
+        return None
+    values = field["values"]
+    return values if all(finite_value(value) for value in values.values()) else None
 
 
 def _field_mapping_name(left: dict[str, Any] | None, right: dict[str, Any] | None) -> str | None:
@@ -1053,6 +2191,103 @@ def _result_contract_mismatches(
     return mismatches
 
 
+def compare_support_reactions(
+    left: dict[str, Any] | None,
+    right: dict[str, Any] | None,
+    *,
+    nodes: dict[int, Vec3],
+    constrained: set[DofKey],
+    tolerance: FieldErrorTolerance,
+    on_violation: Callable[[SupportReactionDifference], None] | None = None,
+) -> SupportReactionComparison:
+    """比较约束平动分量；按节点和分量顺序交付各个可比较的超限项。"""
+
+    if not constrained or any(
+        label not in nodes or not 1 <= dof <= 3 for label, dof in constrained
+    ):
+        raise ValueError("支承反力比较需要同网格中的平动约束。")
+    left_values, left_issue = support_reaction_values(left, constrained)
+    right_values, right_issue = support_reaction_values(right, constrained)
+    common = left_values.keys() & right_values.keys()
+    expected = len(constrained)
+    report = SupportReactionComparison(
+        status="unverified",
+        expected_dofs=expected,
+        compared_dofs=len(common),
+        left_coverage=len(left_values) / expected,
+        right_coverage=len(right_values) / expected,
+        left_issue=left_issue,
+        right_issue=right_issue,
+    )
+    for label, dof in sorted(common):
+        a, b = left_values[label, dof], right_values[label, dof]
+        error = abs(a - b)
+        if not math.isfinite(error):
+            report.reason = "nonfinite_support_reaction_difference"
+            return report
+        scale = max(abs(a), abs(b), tolerance.absolute)
+        relative = error / scale if scale else 0.0
+        exceeds = error > tolerance.absolute and relative > tolerance.relative
+        if exceeds:
+            report.exceeded_dofs += 1
+        maximum = report.max_difference is None or error > report.max_difference.absolute_error_n
+        largest = exceeds and (
+            report.largest_violation is None or error > report.largest_violation.absolute_error_n
+        )
+        if maximum or largest or (exceeds and on_violation is not None):
+            difference = SupportReactionDifference(
+                node=label,
+                position_mm=nodes[label],
+                dof=dof,
+                left_n=a,
+                right_n=b,
+                absolute_error_n=error,
+                relative_error=relative,
+            )
+            if maximum:
+                report.max_difference = difference
+            if largest:
+                report.largest_violation = difference
+            if exceeds and on_violation is not None:
+                on_violation(difference)
+    if report.largest_violation == report.max_difference:
+        report.largest_violation = None
+    if common == constrained:
+        report.status = "failed" if report.exceeded_dofs else "passed"
+    else:
+        report.reason = "incomplete_support_reaction_coverage"
+    return report
+
+
+def support_reaction_values(
+    field: dict[str, Any] | None, constrained: set[DofKey]
+) -> tuple[dict[DofKey, float], str | None]:
+    """读取约束自由度上的原生节点反力，报告单位、分量和覆盖问题。"""
+
+    if field is None:
+        return {}, "missing_reaction_force_field"
+    if not isinstance(field, dict):
+        return {}, "invalid_nodal_reaction_semantics"
+    components = field.get("components")
+    values = field.get("values")
+    if (
+        field.get("location") != "node"
+        or field.get("unit") != "N"
+        or not isinstance(components, list)
+        or [str(component).lower() for component in components] != ["rf1", "rf2", "rf3"]
+        or not isinstance(values, dict)
+    ):
+        return {}, "invalid_nodal_reaction_semantics"
+    samples: dict[DofKey, float] = {}
+    for label, dof in constrained:
+        vector = values.get(str(label))
+        if isinstance(vector, list) and len(vector) == 3 and finite_value(vector[dof - 1]):
+            samples[label, dof] = float(vector[dof - 1])
+    return samples, "missing_or_invalid_reaction_components" if len(samples) != len(
+        constrained
+    ) else None
+
+
 def evaluate_reaction_balance(
     result: dict[str, Any],
     model: ModelParams,
@@ -1061,9 +2296,9 @@ def evaluate_reaction_balance(
 ) -> EquilibriumReport:
     """校核支撑反力合力是否平衡可计算的外加载荷合力。
 
-    集中力、梁全跨线载荷以及参数化板/实体的已知面压力可以计算载荷合力。
-    位移控制、力矩、温度载荷、未知 CAD 受载面积和不支持的区域保持
-    ``unverified``，不以反力场存在替代载荷平衡证据。
+    CalculiX 采用求解输入中的离散载荷与原生支承反力；CAD 实体核对面网格
+    和约束自由度。通用结果只能按已知载荷区域计算合力，缺少必要证据时
+    保持 ``unverified``。
     """
 
     selected_tolerance = tolerance or ComparisonTolerance()
@@ -1082,22 +2317,55 @@ def evaluate_reaction_balance(
             tolerance=selected_tolerance,
             reason="结果缺少 success=true，不能作为已完成求解结果校核。",
         )
-    applied, load_reason = _applied_load_resultant(model)
-    if applied is None:
-        return EquilibriumReport(
-            status="unverified",
-            load_types=load_types,
-            tolerance=selected_tolerance,
-            reason=load_reason,
-        )
-    reaction = _result_reaction_resultant(result, model)
+    applied: tuple[float, float, float] | None
+    force_scale: float | None = None
+    source = "fields.reaction_force + mesh coordinates + model loads"
+    if is_cad_solid_model(model):
+        source = "fields.reaction_force + CAD mesh boundary map"
+        try:
+            boundary = prepare_cad_static(model)
+        except (OSError, ValueError) as exc:
+            return EquilibriumReport(
+                status="unverified",
+                load_types=load_types,
+                tolerance=selected_tolerance,
+                source=source,
+                reason=str(exc),
+            )
+        if result.get("cad_mesh_sha256") != boundary.mesh_sha256:
+            return EquilibriumReport(
+                status="unverified",
+                load_types=load_types,
+                tolerance=selected_tolerance,
+                source=source,
+                reason="结果缺少一致的 CAD 网格 SHA-256。",
+            )
+        applied = boundary.applied_resultant
+        force_scale = boundary.reference_force_n
+        reaction = _cad_reaction_resultant(result, boundary)
+    elif (basis := _compiled_reaction_basis(result)) is not None:
+        source = "CalculiX INP *CLOAD and *BOUNDARY + FRD FORC"
+        applied, reaction, force_scale = basis
+    else:
+        applied, load_reason = _applied_load_resultant(model)
+        if applied is None:
+            return EquilibriumReport(
+                status="unverified",
+                load_types=load_types,
+                tolerance=selected_tolerance,
+                source=source,
+                reason=_reaction_unavailable(result) or load_reason,
+            )
+        reaction = _result_reaction_resultant(result, model)
     if reaction is None:
         return EquilibriumReport(
             status="unverified",
             load_types=load_types,
             applied_resultant=applied,
+            reference_force_n=force_scale,
             tolerance=selected_tolerance,
-            reason="结果缺少可定位到支撑边界的 reaction_force 或节点坐标。",
+            source=source,
+            reason=_reaction_unavailable(result) or "结果缺少完整的支撑反力场或对应节点坐标。",
         )
     residual = (
         reaction[0] + applied[0],
@@ -1105,12 +2373,10 @@ def evaluate_reaction_balance(
         reaction[2] + applied[2],
     )
     absolute_error = max(abs(value) for value in residual)
-    scale = max(
-        *(abs(value) for value in applied),
-        *(abs(value) for value in reaction),
-        selected_tolerance.absolute,
-    )
-    relative_error = absolute_error / scale
+    if force_scale is None:
+        force_scale = max(map(abs, (*applied, *reaction)))
+    scale = max(force_scale, selected_tolerance.absolute)
+    relative_error = absolute_error / scale if scale else 0.0
     passed = (
         absolute_error <= selected_tolerance.absolute
         or relative_error <= selected_tolerance.relative
@@ -1120,10 +2386,12 @@ def evaluate_reaction_balance(
         load_types=load_types,
         applied_resultant=applied,
         reaction_resultant=reaction,
+        reference_force_n=force_scale,
         residual=residual,
         max_absolute_error=absolute_error,
         max_relative_error=relative_error,
         tolerance=selected_tolerance,
+        source=source,
         reason=None if passed else "支撑反力合力未达到载荷平衡阈值。",
     )
 
@@ -1167,6 +2435,14 @@ def _known_pressure_area(model: ModelParams, region: str) -> float | None:
         "plate",
         "all",
     }:
+        # 孔口不承受面压力；缺少离散载荷时不能用外包矩形面积替代。
+        if (
+            "hole_radius" in dimensions
+            or dimensions.get("hole_count", 0.0) >= 1.0
+            or "slot_length" in dimensions
+            or dimensions.get("slot_count", 0.0) >= 1.0
+        ):
+            return None
         length, width = dimensions.get("length"), dimensions.get("width")
         return None if length is None or width is None else length * width
     if model.geometry.type.value == "solid" and key in {
@@ -1179,9 +2455,72 @@ def _known_pressure_area(model: ModelParams, region: str) -> float | None:
     return None
 
 
+def _cad_reaction_resultant(
+    result: dict[str, Any], boundary: CADStaticBoundaries
+) -> tuple[float, float, float] | None:
+    """按求解器输入的约束自由度求和，核对全部支撑节点位置和场覆盖。"""
+
+    fields = result.get("fields")
+    reaction = fields.get("reaction_force") if isinstance(fields, dict) else None
+    if not isinstance(reaction, dict) or reaction.get("source") not in {
+        "RF",
+        "FORC - generated CLOAD",
+    }:
+        return None
+    values = _finite_vectors(reaction.get("values"))
+    points = _node_coordinates(result.get("nodes"))
+    forces: tuple[list[float], list[float], list[float]] = ([], [], [])
+    for label, dof in sorted(boundary.constrained):
+        vector = values.get(str(label), ())
+        point = points.get(str(label))
+        if (
+            len(vector) < 3
+            or point is None
+            or not native_node_matches(boundary.nodes[label], point)
+        ):
+            return None
+        forces[dof - 1].append(vector[dof - 1])
+    return (math.fsum(forces[0]), math.fsum(forces[1]), math.fsum(forces[2]))
+
+
+def _reaction_unavailable(result: dict[str, Any]) -> str | None:
+    fields = result.get("fields")
+    external = fields.get("external_force") if isinstance(fields, dict) else None
+    reason = external.get("reaction_unavailable") if isinstance(external, dict) else None
+    return reason if isinstance(reason, str) else None
+
+
+def _compiled_reaction_basis(
+    result: dict[str, Any],
+) -> tuple[tuple[float, float, float], tuple[float, float, float], float] | None:
+    """读取适配器按原生输入和完整反力场求得的两个合力。"""
+
+    fields = result.get("fields")
+    reaction = fields.get("reaction_force") if isinstance(fields, dict) else None
+    if not isinstance(reaction, dict) or reaction.get("source") != "FORC - generated CLOAD":
+        return None
+    basis = reaction.get("balance_basis")
+    if not isinstance(basis, dict):
+        return None
+    vectors = _finite_vectors(basis)
+    applied = vectors.get("applied_resultant", ())
+    support = vectors.get("reaction_resultant", ())
+    scale = basis.get("reference_force_n")
+    if len(applied) != 3 or len(support) != 3 or not finite_value(scale) or scale < 0.0:
+        return None
+    return (
+        (applied[0], applied[1], applied[2]),
+        (support[0], support[1], support[2]),
+        float(scale),
+    )
+
+
 def _result_reaction_resultant(
     result: dict[str, Any], model: ModelParams
 ) -> tuple[float, float, float] | None:
+    basis = _compiled_reaction_basis(result)
+    if basis is not None:
+        return basis[1]
     fields = result.get("fields")
     reaction = fields.get("reaction_force") if isinstance(fields, dict) else None
     values = reaction.get("values") if isinstance(reaction, dict) else None
@@ -1191,6 +2530,26 @@ def _result_reaction_resultant(
     nodes = _node_coordinates(result.get("nodes"))
     if not nodes:
         nodes = _node_coordinates(result.get("mesh_nodes"))
+    if model.geometry.type is GeometryType.SOLID:
+        # 矩形实体在 x 最小端面约束平动。缺一个固定端反力也不能以剩余节点代算。
+        if not any(
+            bc.type in {BCType.FIXED, BCType.ENCASTRE}
+            and canonical_region_name(bc.region) == "x_min"
+            and {"ux", "uy", "uz"}.issubset(dof.strip().lower() for dof in bc.dofs)
+            and all(value == 0 for value in bc.values)
+            for bc in model.bcs
+        ):
+            return None
+        input_nodes = _node_coordinates(result.get("mesh_nodes")) or nodes
+        labels = axial_end_nodes(input_nodes, upper=False)
+        if not labels or any(
+            len(vectors.get(label, ())) != 3
+            or label not in nodes
+            or not native_node_matches(input_nodes[label], nodes[label])
+            for label in labels
+        ):
+            return None
+        return _sum_vectors(vectors, labels)
     support_labels = _support_reaction_labels(vectors, nodes, model)
     if support_labels:
         return _sum_vectors(vectors, support_labels)
@@ -1266,13 +2625,17 @@ def _pairs_cover_fields(
 
 
 def derive_comparison_fields(
-    result: dict[str, Any], *, elastic_modulus: float, poisson_ratio: float
+    result: dict[str, Any],
+    *,
+    elastic_modulus: float,
+    poisson_ratio: float,
+    model: ModelParams | None = None,
 ) -> dict[str, dict[str, Any]]:
     """从两个适配器均可得到的原始场生成统一语义比较字段。
 
     返回的应力字段为全场绝对最大分量，能量字段按各向同性线弹性本构从
-    应力重建应变能密度摘要，反力字段为最大跨度方向根部区域的合力。每个
-    字段都保留来源和推导说明；缺少必要原始场时，比较器报告 ``unverified``，字段列表保持为空。
+    应力重建应变能密度摘要。反力字段按模型的支撑区域汇总，CAD 实体需有
+    对应模型与面网格映射。缺少字段所需证据时不生成该摘要。
     """
 
     if not math.isfinite(elastic_modulus) or elastic_modulus <= 0.0:
@@ -1314,18 +2677,33 @@ def derive_comparison_fields(
             "source": "fields.stress",
             "derivation": "各向同性线弹性本构的 0.5*sigma:epsilon",
         }
-    reaction = fields.get("reaction_force")
-    reaction_values = reaction.get("values") if isinstance(reaction, dict) else None
-    nodes = _node_coordinates(result.get("nodes"))
-    reaction_vectors = _finite_vectors(reaction_values)
-    root = _root_resultant(reaction_vectors, nodes)
+    if model is not None and is_cad_solid_model(model):
+        equilibrium = evaluate_reaction_balance(result, model)
+        root = equilibrium.reaction_resultant
+        basis = "CAD 面网格约束自由度的反力合力"
+        source = equilibrium.source
+    elif "cad_mesh_sha256" in result:
+        root = None
+        basis = source = ""
+    elif model is not None:
+        root = _result_reaction_resultant(result, model)
+        basis = "模型支撑区域的反力合力"
+        source = "fields.reaction_force + nodes"
+    else:
+        reaction = fields.get("reaction_force")
+        reaction_values = reaction.get("values") if isinstance(reaction, dict) else None
+        root = _root_resultant(
+            _finite_vectors(reaction_values), _node_coordinates(result.get("nodes"))
+        )
+        basis = "最大跨度方向最小坐标边界区域反力合力"
+        source = "fields.reaction_force + nodes"
     if root is not None:
         derived["reaction_resultant"] = {
             "location": "support_boundary",
             "unit": "N",
             "values": {"fx": root[0], "fy": root[1], "fz": root[2]},
-            "source": "fields.reaction_force + nodes",
-            "derivation": "最大跨度方向最小坐标边界区域反力合力",
+            "source": source,
+            "derivation": basis,
         }
     return derived
 
@@ -1401,22 +2779,35 @@ def _coordinate_pairs(
     right_nodes = _node_coordinates(right.get(coordinate_key))
     if not left_nodes or not right_nodes:
         return {}
+    # 取三个投影中候选最少的坐标区间，再按实际三维距离判定。
+    indices = [sorted(right_nodes, key=lambda label: right_nodes[label][axis]) for axis in range(3)]
+    projections = [[right_nodes[label][axis] for label in ids] for axis, ids in enumerate(indices)]
     available = set(right_nodes)
     pairs: dict[str, str] = {}
     for left_label, left_point in sorted(left_nodes.items()):
-        candidates = [(label, _distance(left_point, right_nodes[label])) for label in available]
-        if not candidates:
+        if not available:
             break
-        candidates.sort(key=lambda item: (item[1], item[0]))
-        right_label, distance = candidates[0]
-        if distance > tolerance:
-            continue
-        # 同一坐标在容差范围内对应多个候选节点时没有确定的物理对应关系；
-        # 返回空映射使字段保持未验证，避免选择任意后端本地标签。
-        if len(candidates) > 1 and candidates[1][1] <= tolerance:
-            return {}
-        pairs[left_label] = right_label
-        available.remove(right_label)
+        windows = [
+            (
+                bisect_left(values, math.nextafter(coordinate - tolerance, -math.inf)),
+                bisect_right(values, math.nextafter(coordinate + tolerance, math.inf)),
+            )
+            for coordinate, values in zip(left_point, projections, strict=True)
+        ]
+        axis = min(range(3), key=lambda i: windows[i][1] - windows[i][0])
+        lo, hi = windows[axis]
+        match = None
+        for index in range(lo, hi):
+            label = indices[axis][index]
+            if label not in available or math.dist(left_point, right_nodes[label]) > tolerance:
+                continue
+            if match is not None:
+                # 容差内存在多个可用候选时没有确定的物理对应关系。
+                return {}
+            match = label
+        if match is not None:
+            pairs[left_label] = match
+            available.remove(match)
     return pairs
 
 
@@ -1440,10 +2831,6 @@ def _node_coordinates(value: Any) -> dict[str, tuple[float, float, float]]:
     return result
 
 
-def _distance(left: tuple[float, float, float], right: tuple[float, float, float]) -> float:
-    return math.sqrt(sum((left[index] - right[index]) ** 2 for index in range(3)))
-
-
 def _compare_aligned_values(
     field: str,
     left_values: dict[str, Any],
@@ -1452,39 +2839,17 @@ def _compare_aligned_values(
     tolerance: ComparisonTolerance,
     alignment: str = "node-coordinate",
 ) -> tuple[list[str], list[dict[str, Any]], float, float] | None:
-    compared: list[str] = []
-    differences: list[dict[str, Any]] = []
-    max_abs = 0.0
-    max_rel = 0.0
-    for left_label, right_label in pairs.items():
-        if left_label not in left_values or right_label not in right_values:
-            continue
-        left_items = _flatten(left_values[left_label])
-        right_items = _flatten(right_values[right_label])
-        if len(left_items) != len(right_items):
-            continue
-        compared.append(f"{field}[{left_label}<->{right_label}]")
-        for index, (left_item, right_item) in enumerate(zip(left_items, right_items, strict=True)):
-            absolute = abs(left_item - right_item)
-            scale = max(abs(left_item), abs(right_item), tolerance.absolute)
-            relative = absolute / scale
-            max_abs = max(max_abs, absolute)
-            max_rel = max(max_rel, relative)
-            if absolute > tolerance.absolute and relative > tolerance.relative:
-                differences.append(
-                    {
-                        "field": field,
-                        "label": left_label,
-                        "right_label": right_label,
-                        "component": index,
-                        "left": left_item,
-                        "right": right_item,
-                        "absolute_error": absolute,
-                        "relative_error": relative,
-                        "alignment": alignment,
-                    }
-                )
-    return (compared, differences, max_abs, max_rel) if compared else None
+    aligned = _compare_value_maps(
+        field,
+        [
+            (left_label, right_label, left_values[left_label], right_values[right_label])
+            for left_label, right_label in pairs.items()
+            if left_label in left_values and right_label in right_values
+        ],
+        tolerance,
+        alignment,
+    )
+    return aligned if aligned[0] else None
 
 
 def _compare_value_maps(
@@ -1506,7 +2871,7 @@ def _compare_value_maps(
         for index, (left_item, right_item) in enumerate(zip(left_items, right_items, strict=True)):
             absolute = abs(left_item - right_item)
             scale = max(abs(left_item), abs(right_item), tolerance.absolute)
-            relative = absolute / scale
+            relative = absolute / scale if scale else 0.0
             max_abs = max(max_abs, absolute)
             max_rel = max(max_rel, relative)
             if absolute > tolerance.absolute and relative > tolerance.relative:
@@ -1535,96 +2900,66 @@ def _line_coordinate_values(
     left_field: dict[str, Any],
     right_field: dict[str, Any],
     field_name: str,
+    coordinate_tolerance: float,
 ) -> tuple[list[tuple[str, str, Any, Any]], str] | None:
+    """对称聚合每个梁截面，只比较双方都完整覆盖的轴向位置。"""
+
     left_nodes = _node_coordinates(left.get("nodes"))
     right_nodes = _node_coordinates(right.get("nodes"))
     if not left_nodes or not right_nodes or not _is_line_mesh(left_nodes, right_nodes):
         return None
-    raw_centerline = _raw_centerline_values(
-        left,
-        right,
-        left_nodes,
-        right_nodes,
-        left_field=left_field,
-        right_field=right_field,
-        field_name=field_name,
+    magnitude = (
+        field_name == "displacement"
+        and left_field.get("selector") == right_field.get("selector") == "magnitude"
     )
-    if raw_centerline is not None:
-        return raw_centerline, "line-coordinate-centerline"
-    groups: dict[float, list[tuple[str, Any]]] = {}
-    for label, point in left_nodes.items():
-        if label in left_values:
-            groups.setdefault(round(point[0], 8), []).append((label, left_values[label]))
-    if len(groups) < 2:
+    if magnitude:
+        left_raw = _raw_node_vectors(left, "displacement")
+        right_raw = _raw_node_vectors(right, "displacement")
+        # 先平均截面位移向量，再取幅值，避免把截面转动计为中心线平移。
+        if not left_raw.keys() >= left_values.keys() or not right_raw.keys() >= right_values.keys():
+            return None
+        left_sections = _line_station_means(left_nodes, {k: left_raw[k] for k in left_values})
+        right_sections = _line_station_means(right_nodes, {k: right_raw[k] for k in right_values})
+    else:
+        left_sections = _line_station_means(left_nodes, left_values)
+        right_sections = _line_station_means(right_nodes, right_values)
+    if len(left_sections) < 2 or len(left_sections) != len(right_sections):
         return None
-    ordered = sorted(groups.items())
-    result: list[tuple[str, str, Any, Any]] = []
-    for right_label, point in right_nodes.items():
-        if right_label not in right_values:
-            continue
-        x_key, items = min(ordered, key=lambda item: (abs(item[0] - point[0]), item[0]))
-        flattened = [_flatten(value) for _label, value in items]
-        width = len(flattened[0])
-        if any(len(value) != width for value in flattened):
-            continue
-        averaged = [
-            sum(value[index] for value in flattened) / len(flattened) for index in range(width)
-        ]
-        left_label = f"x={x_key:g}"
-        result.append((left_label, right_label, averaged, right_values[right_label]))
-    return (result, "line-coordinate") if result else None
+    pairs: list[tuple[str, str, Any, Any]] = []
+    for (lx, lv), (rx, rv) in zip(left_sections, right_sections, strict=True):
+        if abs(lx - rx) > coordinate_tolerance or len(lv) != len(rv):
+            return None
+        if magnitude:
+            pairs.append((f"x={lx:g}", f"x={rx:g}", math.hypot(*lv), math.hypot(*rv)))
+        else:
+            pairs.append((f"x={lx:g}", f"x={rx:g}", lv, rv))
+    return pairs, "line-coordinate-centerline" if magnitude else "line-coordinate"
 
 
-def _raw_centerline_values(
-    left: dict[str, Any],
-    right: dict[str, Any],
-    left_nodes: dict[str, tuple[float, float, float]],
-    right_nodes: dict[str, tuple[float, float, float]],
-    *,
-    left_field: dict[str, Any],
-    right_field: dict[str, Any],
-    field_name: str,
-) -> list[tuple[str, str, float, float]] | None:
-    """Compare a scalar invariant reconstructed from raw vector values on a line.
+def _line_station_means(
+    nodes: dict[str, tuple[float, float, float]], values: dict[str, Any]
+) -> list[tuple[float, list[float]]]:
+    """按全局 X 坐标归并梁的截面节点，同一截面使用相同维数的场向量。"""
 
-    Beam solvers may emit section expansion nodes while another backend emits
-    centerline nodes. For displacement magnitude, averaging the raw vector at
-    each axial coordinate removes the cross-section rotation contribution and
-    compares the same centerline translation in both results.
-    """
-
-    if field_name != "displacement":
-        return None
-    if left_field.get("selector") != "magnitude" or right_field.get("selector") != "magnitude":
-        return None
-    left_raw = _raw_node_vectors(left, "displacement")
-    right_raw = _raw_node_vectors(right, "displacement")
-    if not left_raw or not right_raw:
-        return None
-    grouped: dict[float, list[tuple[str, tuple[float, ...]]]] = {}
-    for label, point in left_nodes.items():
-        vector = left_raw.get(label)
-        if vector is not None:
-            grouped.setdefault(round(point[0], 8), []).append((label, vector))
-    if len(grouped) < 2:
-        return None
-    result: list[tuple[str, str, float, float]] = []
-    for right_label, point in right_nodes.items():
-        right_vector = right_raw.get(right_label)
-        if right_vector is None:
-            continue
-        x_key, vectors = min(grouped.items(), key=lambda item: (abs(item[0] - point[0]), item[0]))
-        width = len(vectors[0][1])
-        if width == 0 or any(len(vector) != width for _label, vector in vectors):
-            continue
-        average = [
-            sum(vector[index] for _label, vector in vectors) / len(vectors)
-            for index in range(width)
-        ]
-        left_value = math.sqrt(sum(item * item for item in average))
-        right_value = math.sqrt(sum(item * item for item in right_vector))
-        result.append((f"x={x_key:g}", right_label, left_value, right_value))
-    return result if result else None
+    if not nodes.keys() >= values.keys():
+        return []
+    groups: dict[float, list[list[float]]] = {}
+    for label, value in values.items():
+        try:
+            components = _flatten(value)
+        except (TypeError, ValueError):
+            return []
+        if not components or not all(math.isfinite(item) for item in components):
+            return []
+        groups.setdefault(round(nodes[label][0], 8), []).append(components)
+    sections = []
+    for x, vectors in sorted(groups.items()):
+        width = len(vectors[0])
+        if any(len(vector) != width for vector in vectors):
+            return []
+        means = [sum(vector[index] for vector in vectors) / len(vectors) for index in range(width)]
+        sections.append((x, means))
+    return sections
 
 
 def _raw_node_vectors(result: dict[str, Any], field_name: str) -> dict[str, tuple[float, ...]]:
@@ -1658,10 +2993,9 @@ def _is_line_mesh(
             - min(point[index] for point in nodes.values())
             for index in range(3)
         ]
-        ordered = sorted(values, reverse=True)
-        if ordered[0] <= 0.0 or ordered[1] > ordered[0] * 0.1:
+        if values[0] <= 0.0 or max(values[1:]) > values[0] * 0.1:
             return False
-        spans.append(ordered[0])
+        spans.append(values[0])
     return abs(spans[0] - spans[1]) <= max(spans) * 1.0e-6
 
 
@@ -1686,7 +3020,7 @@ def _compare_summaries(
         right_value = _finite_number(right[key])
         absolute = abs(left_value - right_value)
         scale = max(abs(left_value), abs(right_value), tolerance.absolute)
-        relative = absolute / scale
+        relative = absolute / scale if scale else 0.0
         label = f"summary[{key}]"
         compared.append(f"{field}.{label}")
         max_abs = max(max_abs, absolute)

@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from typing import Optional
 
+from pydantic import ValidationError
+
 from mechagent.config import MechAgentConfig
-from mechagent.core.models import MIN_EXECUTION_CONFIDENCE, ModelParams
+from mechagent.core.models import ModelParams, SimulationCase
 from mechagent.core.rules import ensure_parameter_ranges
 from mechagent.orchestrator.capabilities import SimulationCapability, get_capability
+from mechagent.orchestrator.intent import RequestInputError
 from mechagent.orchestrator.llm_advisor import AgentLLMAdvisor, AgentLLMTrace
 from mechagent.orchestrator.llm_structured import (
     model_params_contract,
@@ -15,6 +18,7 @@ from mechagent.orchestrator.llm_structured import (
     parse_llm_model_params,
 )
 from mechagent.orchestrator.models import DesignAgentOutput, TaskItem
+from mechagent.redaction import redact_sensitive_text
 
 
 class DesignerAgent:
@@ -79,48 +83,38 @@ class DesignerAgent:
             ValueError: 当任务类型不受支持或缺少必要参数时抛出。
         """
 
-        if task.capability_id:
-            if task.intent is None:
-                msg = "DesignerAgent 需要 TaskItem.intent 提供标准化仿真意图。"
-                raise ValueError(msg)
-            raw_request = task.intent.raw_request
-            capability = get_capability(task.capability_id)
-            local_params = _try_parse_model_params(capability.parser, raw_request)
-            trace = self.advisor.complete(
-                "Designer",
-                "从自然语言提取几何、材料、载荷、边界、网格和分析参数",
-                model_params_payload(raw_request, capability, local_params),
-                model_params_contract(capability),
-            )
-            llm_params, trace = parse_llm_model_params(
-                trace,
-                raw_request,
-                normalizer=capability.model_normalizer,
-            )
-            params = local_params if local_params is not None else llm_params
-            if params is None:
-                if task.intent.missing_fields:
-                    _raise_incomplete_intent(task, trace)
-                params = capability.parser(raw_request)
-            ensure_parameter_ranges(params)
-            _ensure_declared_model_case(capability, params)
-            if capability.execution_validator is not None:
-                capability.execution_validator(params)
-            execution_confidence = _execution_confidence(task, params)
-            simulation_case = params.to_simulation_case(
-                raw_request=raw_request,
-                parser=task.intent.source,
-                provenance_confidence=execution_confidence,
-            )
-            simulation_case.ensure_execution_ready()
-            return DesignAgentOutput(
-                model_params=params,
-                simulation_case=simulation_case,
-                designer_llm_trace=trace,
-            )
+        capability, raw_request = _task_request(task)
+        try:
+            params, simulation_case = _validated_design(task, capability, raw_request)
+        except ValueError as exc:
+            trace = self._review(capability, raw_request)
+            raise DesignerAgentError(str(exc), trace) from exc
 
-        msg = f"DesignerAgent 不支持任务类型: {task.case_id}"
-        raise ValueError(msg)
+        return DesignAgentOutput(
+            model_params=params,
+            simulation_case=simulation_case,
+            designer_llm_trace=self._review(capability, raw_request, params),
+        )
+
+    def _review(
+        self, capability: SimulationCapability, request: str, draft: ModelParams | None = None
+    ) -> AgentLLMTrace:
+        # 候选仅进入审计记录，不能替代请求给出的几何、材料、边界或载荷。
+        trace = self.advisor.complete(
+            "Designer",
+            "从自然语言提取几何、材料、载荷、边界、网格和分析参数",
+            model_params_payload(request, capability, draft),
+            model_params_contract(capability),
+        )
+        candidate, trace = parse_llm_model_params(
+            trace, request, normalizer=capability.model_normalizer
+        )
+        if candidate is not None:
+            try:
+                _ensure_declared_model_case(capability, candidate)
+            except ValueError as exc:
+                trace = trace.model_copy(update={"error": redact_sensitive_text(str(exc))})
+        return trace
 
 
 class DesignerAgentError(ValueError):
@@ -131,27 +125,50 @@ class DesignerAgentError(ValueError):
         self.llm_trace = llm_trace
 
 
-def _execution_confidence(task: TaskItem, params: ModelParams) -> float:
-    """区分缺项诊断置信度与已完成结构化模型的执行置信度。"""
+def validate_task_design(task: TaskItem) -> tuple[ModelParams, SimulationCase]:
+    """预检和执行使用同一解析规则、模型约束和置信度门槛。"""
 
+    capability, raw_request = _task_request(task)
+    return _validated_design(task, capability, raw_request)
+
+
+def _task_request(task: TaskItem) -> tuple[SimulationCapability, str]:
+    if not task.capability_id:
+        raise ValueError(f"DesignerAgent 不支持任务类型: {task.case_id}")
     if task.intent is None:
         raise ValueError("DesignerAgent 需要 TaskItem.intent 提供标准化仿真意图。")
-    confidence = task.intent.confidence
-    if task.intent.missing_fields and params.metadata.get("source") == "llm_structured":
-        return max(confidence, MIN_EXECUTION_CONFIDENCE)
-    return confidence
+    return get_capability(task.capability_id), task.intent.raw_request
 
 
-def _try_parse_model_params(parser: object, request: str) -> ModelParams | None:
-    if not callable(parser):
-        return None
+def _validated_design(
+    task: TaskItem, capability: SimulationCapability, request: str
+) -> tuple[ModelParams, SimulationCase]:
+    assert task.intent is not None
     try:
-        parsed = parser(request)
-    except ValueError:
-        return None
-    if isinstance(parsed, ModelParams):
-        return parsed
-    return None
+        params = capability.parser(request)
+    except ValidationError as exc:
+        # Schema 消息只引用字段和规则，不重复打印用户提交的值。
+        details = "; ".join(
+            f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}"
+            for issue in exc.errors(include_url=False, include_input=False)
+        )
+        raise RequestInputError("invalid_required_inputs", details) from exc
+    try:
+        ensure_parameter_ranges(params)
+    except ValueError as exc:
+        raise RequestInputError("invalid_required_inputs", str(exc)) from exc
+    _ensure_declared_model_case(capability, params)
+    if capability.execution_validator is not None:
+        capability.execution_validator(params)
+    if task.intent.missing_fields:
+        raise RequestInputError.missing(task.title, task.intent.missing_fields)
+    simulation_case = params.to_simulation_case(
+        raw_request=request,
+        parser="deterministic",
+        provenance_confidence=task.intent.confidence,
+    )
+    simulation_case.ensure_execution_ready()
+    return params, simulation_case
 
 
 def _ensure_declared_model_case(
@@ -168,19 +185,3 @@ def _ensure_declared_model_case(
         f"{capability.capability_id} 支持的模型编号: {supported}。"
     )
     raise ValueError(msg)
-
-
-def _raise_incomplete_intent(
-    task: TaskItem,
-    llm_trace: AgentLLMTrace | None = None,
-) -> None:
-    if task.intent is None:
-        msg = "DesignerAgent 需要 TaskItem.intent 提供标准化仿真意图。"
-        raise DesignerAgentError(msg, llm_trace)
-    missing_fields = list(task.intent.missing_fields)
-    if "单一几何类型" in missing_fields:
-        msg = "仿真请求包含多个几何类型或多个物理任务；请拆分为单个仿真任务。"
-        raise DesignerAgentError(msg, llm_trace)
-    task_title = task.title or "仿真任务"
-    msg = f"{task_title}缺少必要参数: {'、'.join(missing_fields)}。"
-    raise DesignerAgentError(msg, llm_trace)

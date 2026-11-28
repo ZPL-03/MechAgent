@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Abaqus/CAE runtime: geometry, mesh, static solve and ODB extraction."""
+"""在 Abaqus/CAE 内建模、划分网格、求解并从 ODB 读取结果。"""
 from __future__ import print_function
 
 import json
 import os
 from abaqus import mdb
 from abaqusConstants import (THREE_D, DEFORMABLE_BODY, ON, OFF, C3D8R,
-                             STANDARD, HEX, STRUCTURED, UNSET)
+                             STANDARD, HEX, STRUCTURED, UNSET, MEGA_BYTES)
 import mesh
 from odbAccess import openOdb
 
@@ -31,7 +31,7 @@ assembly.Set(name="Left", faces=instance.faces.findAt(((0.0, 5.0, 5.0),)))
 assembly.Set(name="Origin", vertices=instance.vertices.findAt(((0.0, 0.0, 0.0),)))
 assembly.Set(name="Roll", vertices=instance.vertices.findAt(((0.0, 10.0, 0.0),)))
 assembly.Surface(name="Right", side1Faces=instance.faces.findAt(((100.0, 5.0, 5.0),)))
-# Restrain rigid motion while allowing the exact Poisson contraction.
+# 去除刚体自由度，保留单轴拉伸的横向泊松收缩。
 model.DisplacementBC(name="Axial", createStepName="Initial", region=assembly.sets["Left"],
                      u1=0.0, u2=UNSET, u3=UNSET)
 model.DisplacementBC(name="Pin", createStepName="Initial", region=assembly.sets["Origin"],
@@ -41,10 +41,13 @@ model.DisplacementBC(name="Rotation", createStepName="Initial", region=assembly.
 model.StaticStep(name="Load", previous="Initial", nlgeom=OFF)
 model.Pressure(name="Tension", createStepName="Load", region=assembly.surfaces["Right"],
                magnitude=-1.0)
-job = mdb.Job(name="mechagent_abaqus_smoke", model=model.name, numCpus=1)
+# 固定小算例的内存预算，不从整机物理内存比例推算。
+job = mdb.Job(name="mechagent_abaqus_smoke", model=model.name, numCpus=1,
+              memory=256, memoryUnits=MEGA_BYTES)
 job.writeInput(consistencyChecking=ON)
 job.submit(consistencyChecking=ON)
 job.waitForCompletion()
+# 无界面运行的 CAE 状态可能为空，以求解器状态文件和 ODB 为准。
 with open("mechagent_abaqus_smoke.sta", "r") as stream:
     status_text = stream.read()
 if "THE ANALYSIS HAS COMPLETED SUCCESSFULLY" not in status_text:
@@ -53,6 +56,9 @@ if os.path.exists("mechagent_abaqus_smoke.lck"):
     raise RuntimeError("Abaqus output database is still locked")
 odb = openOdb(path="mechagent_abaqus_smoke.odb", readOnly=True)
 try:
+    version = odb.jobData.version
+    if not version:
+        raise RuntimeError("ODB does not contain the solver version")
     frame = odb.steps["Load"].frames[-1]
     end_labels = set(node.label for node in odb.rootAssembly.instances["BLOCK-1"].nodes
                      if abs(node.coordinates[0] - 100.0) < 1.0e-5)
@@ -61,6 +67,7 @@ try:
     stresses = [float(value.data[0]) for value in frame.fieldOutputs["S"].values]
     result = {
         "solver": "Abaqus/Standard", "analysis": "linear_static",
+        "solver_version": str(version),
         "model": "100 x 10 x 10 mm block, uniaxial tension",
         "element_type": "C3D8R", "node_count": len(part.nodes),
         "element_count": len(part.elements), "volume_mm3": part.getVolume(part.cells[:]),
@@ -71,5 +78,5 @@ try:
     }
 finally:
     odb.close()
-with open("result.json", "w") as stream:
+with open("native-result.json", "w") as stream:
     json.dump(result, stream, indent=2, sort_keys=True)

@@ -1,11 +1,11 @@
-"""使用真实 CalculiX 运行 CAD 直接网格的网格独立性案例。"""
+"""运行 CAD 网格位移基准，或复核归档网格的共同点场量与原生应力。"""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,7 @@ for source in (
     if str(source) not in sys.path:
         sys.path.insert(0, str(source))
 
+from mechagent.cad_archive import CADResultArchive, read_cad_result_archive  # noqa: E402
 from mechagent.config import MechAgentConfig  # noqa: E402
 from mechagent.core import (  # noqa: E402
     CADMeshConvergenceRun,
@@ -26,15 +27,37 @@ from mechagent.core import (  # noqa: E402
 )
 from mechagent.core.adapters.calculix import CalculiXAdapter  # noqa: E402
 from mechagent.core.adapters.gmsh_cad_mesh import GmshCADInpMesher  # noqa: E402
+from mechagent.core.cad import GeometryCandidate  # noqa: E402
+from mechagent.core.cad_convergence import evaluate_cad_sampled_convergence  # noqa: E402
+from mechagent.core.cad_stress import (  # noqa: E402
+    NATIVE_STRESS_COORDINATE_TOLERANCE_MM,
+    evaluate_cylinder_native_stress,
+)
+from mechagent.core.compare import SampledElementTolerance  # noqa: E402
+from mechagent.core.exceptions import SolverError  # noqa: E402
+from mechagent.core.field_sampling import CommonPointPlan  # noqa: E402
 from mechagent.core.mesher import MeshConfig  # noqa: E402
-from mechagent.core.models import ElementType, MeshSizeFieldSpec  # noqa: E402
+from mechagent.core.models import ElementType, SimulationCase  # noqa: E402
+from mechagent.core.results import compute_cad_continuum_digest  # noqa: E402
 from mechagent.core.solver import SolverConfig  # noqa: E402
-from mechagent.evidence import write_manifest  # noqa: E402
+from mechagent.evidence import (  # noqa: E402
+    atomic_json,
+    prepare_run_directory,
+    sha256,
+    write_manifest,
+)
 from mechagent.orchestrator.agents.geometry import GeometryAgent  # noqa: E402
 from run_cad_topology_case import (  # noqa: E402
+    _SECTOR_BORE_BAND_OUTER_RADIUS,
+    _SECTOR_INNER_RADIUS,
+    _SECTOR_OUTER_RADIUS,
+    _SECTOR_PRESSURE,
     _SOLID_BOUNDS,
-    _write_box_step,
-    _write_hole_box_step,
+    _benchmark_load_steps,
+    _parse_local_size_fields,
+    _pressure_sector_case,
+    _with_mesh_spec,
+    _write_fixture_geometry,
 )
 
 _DEFAULT_SEEDS = {
@@ -53,7 +76,15 @@ class CADMeshRunError(RuntimeError):
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["sampled"]:
+        return _sampled_main(arguments[1:])
+    if arguments[:1] == ["native-stress"]:
+        return _native_stress_main(arguments[1:])
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="离线评价：sampled --help；native-stress --help。",
+    )
     parser.add_argument("--cad", type=Path, help="输入 STEP/IGES/BREP 文件。")
     parser.add_argument("--generate-box", action="store_true")
     parser.add_argument("--generate-hole-box", action="store_true")
@@ -73,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
         help="CAD 区域局部尺寸场，可重复指定。",
     )
     parser.add_argument("--timeout", type=int, default=3600)
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     args.case_id = args.case_id or ("CAD-HOLE-BOX" if args.generate_hole_box else "CAD-BOX")
 
     generator_count = int(args.generate_box) + int(args.generate_hole_box)
@@ -116,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
             quantity="end_face_mean_ux",
             unit="mm",
             solver="calculix",
-            source_sha256=_sha256_file(source),
+            source_sha256=sha256(source),
             topology_digest=analysis.candidate.topology_digest,
             region_contract_digest=contract_digest,
             runs=runs,
@@ -164,6 +195,182 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
 
+def _archive_series_parser(command: str, description: str) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=f"{Path(sys.argv[0]).name} {command}", description=description
+    )
+    parser.add_argument("--backend", choices=("calculix", "abaqus"), required=True)
+    parser.add_argument(
+        "--run-manifest",
+        type=Path,
+        action="append",
+        required=True,
+        help="CAD 算例清单，从粗到细依次指定。",
+    )
+    parser.add_argument("--quality-threshold", type=float, default=0.3)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    return parser
+
+
+def _prepare_archive_series(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    if len(args.run_manifest) < 2:
+        parser.error("至少需要两个 --run-manifest。")
+    if not 0.0 < args.quality_threshold <= 1.0:
+        parser.error("--quality-threshold 必须在 (0, 1] 内。")
+    try:
+        prepare_run_directory(args.output_dir)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+
+
+def _sampled_main(argv: list[str]) -> int:
+    parser = _archive_series_parser("sampled", "比较同一求解器相邻四面体网格上的共同点单元场。")
+    parser.add_argument("--points", type=Path, required=True, help="所有网格共用的点集 JSON。")
+    parser.add_argument("--element-tolerances", type=Path, required=True)
+    args = parser.parse_args(argv)
+    _prepare_archive_series(parser, args)
+
+    levels: list[dict[str, Any]] = []
+    details: dict[str, Any] = {
+        "kind": "cad_sampled_mesh_stability",
+        "backend": args.backend,
+        "quality_threshold": args.quality_threshold,
+        "input_levels": levels,
+    }
+    try:
+        sampling = CommonPointPlan.model_validate_json(args.points.read_bytes())
+        tolerance = SampledElementTolerance.model_validate_json(
+            args.element_tolerances.read_bytes()
+        )
+        atomic_json(args.output_dir / "points.json", sampling.model_dump(mode="json"))
+        atomic_json(args.output_dir / "element-tolerances.json", tolerance.model_dump(mode="json"))
+        report = evaluate_cad_sampled_convergence(
+            backend=args.backend,
+            results=_sampled_levels(args, levels),
+            sampling=sampling,
+            tolerance=tolerance,
+        )
+        atomic_json(args.output_dir / "convergence.json", report.model_dump(mode="json"))
+        details.update(status=report.status, reason=report.reason, report="convergence.json")
+    except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+        details.update(status="failed", error=str(exc))
+    manifest = write_manifest(args.output_dir, status=details["status"], details=details)
+    _print_summary(details, manifest)
+    return 0 if details["status"] == "passed" else 1
+
+
+def _sampled_levels(
+    args: argparse.Namespace, levels: list[dict[str, Any]]
+) -> Iterator[dict[str, Any]]:
+    for archive in _archive_levels(args, levels):
+        yield archive.result
+
+
+def _archive_levels(
+    args: argparse.Namespace, levels: list[dict[str, Any]]
+) -> Iterator[CADResultArchive]:
+    # 每次只读取下一档；只有共同点比较需要同时持有相邻两个网格的结果。
+    for path in args.run_manifest:
+        try:
+            archive = read_cad_result_archive(path, args.backend, args.quality_threshold)
+            record = archive.summary
+            if levels and record["solver_version"] != levels[0]["solver_version"]:
+                raise ValueError("各档必须使用同一求解器版本。")
+        except (OSError, ValueError, KeyError, TypeError, SolverError, OverflowError) as exc:
+            raise ValueError(f"无法读取第 {len(levels) + 1} 档清单 {path}: {exc}") from exc
+        levels.append(record)
+        yield archive
+        del archive
+
+
+def _native_stress_main(argv: list[str]) -> int:
+    parser = _archive_series_parser(
+        "native-stress", "在厚壁圆筒各档网格的全部原生积分点上复核 Lamé 应力。"
+    )
+    parser.add_argument(
+        "--bore-band-outer-radius-mm", type=float, default=_SECTOR_BORE_BAND_OUTER_RADIUS
+    )
+    args = parser.parse_args(argv)
+    radius = args.bore_band_outer_radius_mm
+    if not _SECTOR_INNER_RADIUS < radius < _SECTOR_OUTER_RADIUS:
+        parser.error("内壁带外缘必须在厚壁圆筒内外半径之间。")
+    _prepare_archive_series(parser, args)
+
+    levels: list[dict[str, Any]] = []
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "kind": "cad_native_pressure_stress_reference",
+        "reference": {
+            "model": "lame_plane_strain",
+            "inner_radius_mm": _SECTOR_INNER_RADIUS,
+            "outer_radius_mm": _SECTOR_OUTER_RADIUS,
+            "full_load_pressure_mpa": _SECTOR_PRESSURE,
+        },
+        "backend": args.backend,
+        "quality_threshold": args.quality_threshold,
+        "coordinate_tolerance_mm": NATIVE_STRESS_COORDINATE_TOLERANCE_MM,
+        "bore_band_outer_radius_mm": radius,
+        "levels": levels,
+    }
+    try:
+        seen: set[str] = set()
+        for archive in _archive_levels(args, levels):
+            summary = archive.summary
+            _require_pressure_sector_contract(archive.case)
+            if summary["mesh_sha256"] in seen or (
+                len(levels) > 1
+                and (
+                    summary["cad_continuum_digest"] != levels[0]["cad_continuum_digest"]
+                    or summary["element_count"] <= levels[-2]["element_count"]
+                )
+            ):
+                raise ValueError("各档使用同一连续模型和单元族，网格摘要不同且单元数递增。")
+            seen.add(summary["mesh_sha256"])
+            frames = evaluate_cylinder_native_stress(
+                archive.case,
+                archive.mesh,
+                archive.result,
+                inner_radius_mm=_SECTOR_INNER_RADIUS,
+                outer_radius_mm=_SECTOR_OUTER_RADIUS,
+                bore_band_outer_radius_mm=radius,
+                pressure_mpa=_SECTOR_PRESSURE,
+            )
+            summary["frames"] = [frame.model_dump(mode="json") for frame in frames]
+            del archive
+        statuses = {frame["status"] for level in levels for frame in level["frames"]}
+        if "failed" in statuses:
+            report.update(status="failed", reason="native_stress_rms_exceeds_limit")
+        elif "unverified" in statuses:
+            report.update(status="unverified", reason="native_stress_coverage_incomplete")
+        else:
+            report.update(status="passed")
+    except (OSError, ValueError, KeyError, TypeError, SolverError, OverflowError) as exc:
+        report.update(status="failed", reason="invalid_archive_series", error=str(exc))
+    atomic_json(args.output_dir / "convergence.json", report)
+    details = {key: value for key, value in report.items() if key != "levels"}
+    details.update(report="convergence.json", level_count=len(levels))
+    manifest = write_manifest(args.output_dir, status=report["status"], details=details)
+    _print_summary(details, manifest)
+    return 0 if report["status"] == "passed" else 1
+
+
+def _require_pressure_sector_contract(case: SimulationCase) -> None:
+    # 与求解基准共用几何绑定、材料、压力、约束与三步载荷契约，避免按案例名套用解析解。
+    candidate = GeometryCandidate.model_validate(
+        {
+            **case.model.metadata["cad_geometry"],
+            "geometry_type": case.model.geometry.type,
+            "dimensions": case.model.geometry.dimensions,
+        }
+    )
+    expected = _pressure_sector_case(candidate, case.model.mesh.seed_size)
+    expected = _with_mesh_spec(expected, case.model.mesh)
+    expected = expected.model_copy(update={"load_steps": _benchmark_load_steps(expected)})
+    digest = compute_cad_continuum_digest(case)
+    if digest is None or digest != compute_cad_continuum_digest(expected):
+        raise ValueError("归档的物理输入和分析步不符合厚壁圆筒参考算例。")
+
+
 def _source_path(
     cad: Path | None,
     output_dir: Path,
@@ -174,10 +381,7 @@ def _source_path(
         source = cad.resolve()
     else:
         source = output_dir / ("hole_box.step" if generate_hole_box else "box.step")
-        if generate_box:
-            _write_box_step(source)
-        else:
-            _write_hole_box_step(source)
+        _write_fixture_geometry(source, "box" if generate_box else "hole_box")
     if not source.is_file():
         raise FileNotFoundError(f"CAD 文件不存在: {source}")
     return source
@@ -226,7 +430,7 @@ def _run_sizes(
     seeds: tuple[float, ...],
 ) -> list[CADMeshConvergenceRun]:
     runs: list[CADMeshConvergenceRun] = []
-    source_hash = _sha256_file(source)
+    source_hash = sha256(source)
     for index, seed in enumerate(seeds, start=1):
         run_dir = args.output_dir / f"mesh_{index:02d}_{seed:g}"
         run_dir.mkdir()
@@ -265,7 +469,7 @@ def _run_sizes(
             if not result.get("success"):
                 raise RuntimeError(str(result.get("error") or result.get("error_message")))
             value = _end_face_mean_ux(result, mesh.metadata)
-            mesh_hash = _sha256_file(mesh.mesh_file)
+            mesh_hash = sha256(mesh.mesh_file)
             run_topology_digest = mesh.metadata.get("topology_digest")
             if not isinstance(run_topology_digest, str) or not run_topology_digest:
                 raise ValueError("CAD 网格结果缺少 topology_digest。")
@@ -315,22 +519,6 @@ def _run_sizes(
     return runs
 
 
-def _parse_local_size_fields(values: list[str]) -> list[MeshSizeFieldSpec]:
-    fields: list[MeshSizeFieldSpec] = []
-    for value in values:
-        parts = value.split(":")
-        if len(parts) != 3:
-            raise ValueError("--local-size-field 必须使用 REGION:SIZE_MM:DISTANCE_MM 格式。")
-        region, raw_size, raw_distance = (item.strip() for item in parts)
-        try:
-            size = float(raw_size)
-            distance = float(raw_distance)
-        except ValueError as exc:
-            raise ValueError(f"--local-size-field 数值无效: {value}。") from exc
-        fields.append(MeshSizeFieldSpec(region=region, size=size, distance=distance))
-    return fields
-
-
 def _end_face_mean_ux(result: dict[str, Any], metadata: dict[str, Any]) -> float:
     fields = result.get("fields")
     displacement = fields.get("displacement") if isinstance(fields, dict) else None
@@ -350,14 +538,6 @@ def _end_face_mean_ux(result: dict[str, Any], metadata: dict[str, Any]) -> float
     return sum(ux_values) / len(ux_values)
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _write_json(path: Path, payload: object) -> None:
     path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8"
@@ -365,9 +545,11 @@ def _write_json(path: Path, payload: object) -> None:
 
 
 def _print_summary(details: dict[str, Any], manifest: Path) -> None:
-    print(
-        json.dumps({"status": details.get("status"), "manifest": str(manifest)}, ensure_ascii=False)
-    )
+    summary = {"status": details.get("status"), "manifest": str(manifest)}
+    for key in ("reason", "error"):
+        if details.get(key):
+            summary[key] = details[key]
+    print(json.dumps(summary, ensure_ascii=False))
 
 
 if __name__ == "__main__":

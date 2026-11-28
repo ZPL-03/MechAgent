@@ -149,6 +149,12 @@ def test_config_rejects_non_finite_public_numeric_settings() -> None:
         KnowledgeSettings(bm25_weight=float("inf"))
 
 
+@pytest.mark.parametrize("value", (0, 160_001, "100000", 100_000.0, True))
+def test_output_budget_rejects_non_integer_and_out_of_range_limits(value: object) -> None:
+    with pytest.raises(ValueError, match="static_node_frame_limit"):
+        OutputSettings.model_validate({"static_node_frame_limit": value})
+
+
 def test_config_normalizes_supported_backend_names() -> None:
     assert LLMSettings(provider="OPENAI_COMPATIBLE").provider == "openai_compatible"
     assert SolverSettings(default="CALCULIX").default == "calculix"

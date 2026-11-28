@@ -28,9 +28,13 @@ from mechagent.core.cad_convergence import (
 from mechagent.core.compare import (
     BackendComparison,
     BackendStepComparison,
+    CommonPointEvidence,
     ComparisonTolerance,
+    ElementSamplingEvidence,
     EquilibriumReport,
     FieldComparison,
+    FieldErrorTolerance,
+    SampledElementTolerance,
     StepFrameComparison,
     compare_backend_results,
     compare_backend_step_fields,
@@ -75,7 +79,13 @@ from mechagent.core.factory import (
     unregister_mesher,
     unregister_solver,
 )
+from mechagent.core.field_sampling import CommonPoint, CommonPointPlan
 from mechagent.core.materials import BUILTIN_MATERIALS, MaterialDefinition, match_builtin_material
+from mechagent.core.mesh_transfer import (
+    MeshTransferReport,
+    MeshTransferSample,
+    compare_backend_mesh_fields,
+)
 from mechagent.core.mesher import (
     AbstractMesher,
     MeshConfig,
@@ -88,6 +98,8 @@ from mechagent.core.postproc import PostProcessor
 from mechagent.core.results import (
     attach_case_result_fields,
     attach_mapped_result_fields,
+    compute_cad_continuum_digest,
+    compute_cad_physics_digest,
     compute_case_digest,
     compute_mesh_digest,
     compute_physical_case_digest,
@@ -157,15 +169,26 @@ __all__ = [
     "PostProcessor",
     "BackendComparison",
     "BackendStepComparison",
+    "CommonPoint",
+    "CommonPointEvidence",
+    "CommonPointPlan",
     "ComparisonTolerance",
+    "ElementSamplingEvidence",
     "EquilibriumReport",
     "FieldComparison",
+    "FieldErrorTolerance",
+    "SampledElementTolerance",
     "StepFrameComparison",
+    "MeshTransferReport",
+    "MeshTransferSample",
+    "compare_backend_mesh_fields",
     "compare_backend_results",
     "compare_backend_step_fields",
     "evaluate_reaction_balance",
     "attach_case_result_fields",
     "attach_mapped_result_fields",
+    "compute_cad_continuum_digest",
+    "compute_cad_physics_digest",
     "compute_case_digest",
     "compute_mesh_digest",
     "compute_physical_case_digest",

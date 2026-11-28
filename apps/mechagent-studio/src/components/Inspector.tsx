@@ -13,10 +13,12 @@ import {
   ShieldCheck,
   Workflow,
 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { StudioApi } from "../lib/api";
+import { downloadBlob } from "../lib/download";
 import { agentChainToneLabel, agentTraceDetails } from "../lib/agentChain";
 import { formatEventTime } from "../lib/format";
-import { jobElapsedLabel, jobStatusLabel, shortJobId } from "../lib/job";
+import { isActiveJob, jobElapsedLabel, jobStatusLabel, shortJobId } from "../lib/job";
 import { artifactLabel, runOutcome } from "../lib/results";
 import { stageStateLabel } from "../lib/stages";
 import type {
@@ -26,6 +28,7 @@ import type {
   StageRow,
 } from "../lib/uiTypes";
 import type {
+  StudioArtifact,
   StudioJobResponse,
   StudioProgressEvent,
   StudioRunResponse,
@@ -34,6 +37,7 @@ import type {
 import { CompactEmpty } from "./common";
 
 export function InspectorRail({
+  api,
   monitorTick,
   activeJob,
   result,
@@ -47,9 +51,11 @@ export function InspectorRail({
   summaryJson,
   eventLog,
   onCopyArtifact,
+  onCopyJobId,
   onDownloadJson,
   onCopyJson,
 }: {
+  api: StudioApi;
   monitorTick: number;
   activeJob: StudioJobResponse | null;
   result: StudioRunResponse | null;
@@ -63,11 +69,13 @@ export function InspectorRail({
   summaryJson: string;
   eventLog: StudioProgressEvent[];
   onCopyArtifact: (artifact: string, label: string) => void;
+  onCopyJobId: (jobId: string) => void;
   onDownloadJson: () => void;
   onCopyJson: () => void;
 }) {
   const { t } = useI18n();
   const [activeInspectorTab, setActiveInspectorTab] = useState("workflow");
+  const archiveJob = activeJob && !isActiveJob(activeJob) && activeJob.artifacts?.length ? activeJob : null;
   const inspectorTabs: Array<{
     key: string;
     label: string;
@@ -93,10 +101,16 @@ export function InspectorRail({
     {
       key: "artifacts",
       label: t("产物"),
-      title: t("阶段产物"),
+      title: t(archiveJob ? "作业归档" : "阶段产物"),
       icon: <Database aria-hidden="true" size={16} />,
+      actions: archiveJob ? <button className="icon-button" type="button" title={t("复制完整作业标识")}
+        aria-label={t("复制完整作业标识")} onClick={() => onCopyJobId(archiveJob.job_id)}>
+        <Copy aria-hidden="true" size={16} />
+      </button> : undefined,
       content:
-        artifacts.length > 0 ? (
+        archiveJob ? (
+          <ArchivedArtifacts api={api} key={archiveJob.job_id} job={archiveJob} />
+        ) : artifacts.length > 0 ? (
           <ArtifactList artifacts={artifacts} onCopy={onCopyArtifact} />
         ) : (
           <CompactEmpty text={t("运行后显示报告、网格和求解器输出路径。")} />
@@ -293,7 +307,7 @@ function Verdict({
       )}
       <div>
         <strong>{t(outcome.title)}</strong>
-        <span>{t(outcome.message)}</span>
+        {outcome.message && <span>{t(outcome.message)}</span>}
         {job && (
           <span>{`${t(shortJobId(job.job_id))} · ${t(jobStatusLabel(job.status))}`}</span>
         )}
@@ -361,6 +375,48 @@ function AgentChainPanel({ items }: { items: AgentChainItem[] }) {
       ))}
     </div>
   );
+}
+
+function ArchivedArtifacts({ api, job }: { api: StudioApi; job: StudioJobResponse }) {
+  const { t, locale } = useI18n();
+  const active = useRef<AbortController | null>(null);
+  const [pending, setPending] = useState<string>();
+  const [error, setError] = useState("");
+  useEffect(() => () => active.current?.abort(), []);
+
+  async function download(file: StudioArtifact) {
+    if (active.current) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setError("");
+    setPending(file.path);
+    try {
+      const blob = await api.downloadArtifact(job.job_id, file.path, controller.signal);
+      downloadBlob(blob, file.path.split("/").at(-1) || "artifact");
+    } catch (failure) {
+      if (!controller.signal.aborted && !api.signal?.aborted) {
+        setError(failure instanceof Error ? failure.message : "作业文件下载失败。");
+      }
+    } finally {
+      active.current = null;
+      if (!controller.signal.aborted) setPending(undefined);
+    }
+  }
+
+  return <div aria-label={t("作业归档")}>
+    {error && <p role="alert" className="preflight-error">{t(error)}</p>}
+    {job.artifacts?.map((file) => <div className="artifact-item" key={file.path}>
+      <span>{t("{0} 字节", file.size.toLocaleString(locale))}</span>
+      <code title={file.path}>{file.path}</code>
+      <button type="button" className="icon-button" disabled={Boolean(pending)}
+        aria-label={t("下载作业文件：{0}", file.path)} title={t("下载文件")}
+        onClick={() => void download(file)}>
+        {pending === file.path
+          ? <LoaderCircle aria-hidden="true" size={15} className="spin" />
+          : <Download aria-hidden="true" size={15} />}
+      </button>
+    </div>)}
+  </div>;
 }
 
 function ArtifactList({

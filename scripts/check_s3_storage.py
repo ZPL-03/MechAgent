@@ -1,8 +1,9 @@
-"""对真实 S3 兼容对象存储执行最小写入、校验、读取、列举和清理验收。"""
+"""检查 S3 对象读写权限或归档前缀的过期规则。"""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import secrets
 import tempfile
@@ -10,13 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from mechagent.evidence import atomic_json, verify_manifest, write_manifest
-from mechagent.runtime.artifacts import S3ArtifactStore
+from mechagent.runtime.artifacts import ArtifactTransferError, S3ArtifactStore, _s3_error_code
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bucket", required=True, help="S3 bucket 名称。")
-    parser.add_argument("--prefix", default="mechagent-probe", help="对象前缀。")
+    parser.add_argument("--prefix", help="对象前缀；读写探针默认使用 mechagent-probe。")
     parser.add_argument("--endpoint-url", help="S3 兼容服务端点；AWS S3 可省略。")
     parser.add_argument("--region", help="AWS 区域。")
     parser.add_argument(
@@ -29,11 +30,21 @@ def main(argv: list[str] | None = None) -> int:
         help="保留探针对象；默认删除以避免留下临时对象。",
     )
     parser.add_argument(
+        "--check-expiration",
+        action="store_true",
+        help="只读检查归档前缀是否受当前对象过期规则覆盖。",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         help="可选证据目录；写入 probe.json 和可校验的 manifest.json。",
     )
     args = parser.parse_args(argv)
+    if args.check_expiration and (
+        args.prefix is None or args.keep_object or args.require_lifecycle_id is not None
+    ):
+        parser.error("--check-expiration 需要显式 --prefix，且不能与读写探针选项合用。")
+    prefix = "mechagent-probe" if args.prefix is None else args.prefix
     try:
         import boto3
     except ImportError as exc:
@@ -46,12 +57,12 @@ def main(argv: list[str] | None = None) -> int:
         client_kwargs["region_name"] = args.region
     try:
         client = boto3.client("s3", **client_kwargs)
-        store = S3ArtifactStore(args.bucket, args.prefix, client=client)
+        store = S3ArtifactStore(args.bucket, prefix, client=client)
     except Exception as exc:  # boto3/provider errors must return a stable CLI failure
         result = {
             "status": "failed",
             "bucket": args.bucket,
-            "prefix": args.prefix.strip("/"),
+            "prefix": prefix.strip("/"),
             "checks": {},
             "errors": [f"无法创建 S3 客户端：{_safe_error(exc)}"],
             "keep_object": args.keep_object,
@@ -59,12 +70,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 1
 
-    result = run_probe(
-        client,
-        store,
-        require_lifecycle_id=args.require_lifecycle_id,
-        keep_object=args.keep_object,
-    )
+    if args.check_expiration:
+        result = check_expiration_scope(client, store)
+    else:
+        result = run_probe(
+            client,
+            store,
+            require_lifecycle_id=args.require_lifecycle_id,
+            keep_object=args.keep_object,
+        )
     if args.output_dir:
         manifest = write_probe_evidence(result, args.output_dir)
         result["manifest"] = str(manifest)
@@ -82,52 +96,38 @@ def run_probe(
     """执行探针并返回不含凭据的结果；客户端由调用方注入以便隔离测试。"""
 
     content = secrets.token_bytes(128)
-    try:
-        digest = store.put_bytes(content)
-    except Exception as exc:  # boto3/provider errors must remain an explicit failed result
-        return {
-            "status": "failed",
-            "bucket": store.bucket,
-            "prefix": store.prefix,
-            "object_key": None,
-            "checks": {"put": False},
-            "errors": [f"对象写入失败：{_safe_error(exc)}"],
-            "keep_object": keep_object,
-        }
+    digest = hashlib.sha256(content).hexdigest()
     key = store._key(digest)
-    checks: dict[str, bool] = {"put": True}
+    checks = {"put": False, "get_sha256": False, "list": False}
     errors: list[str] = []
     try:
-        checks["head_sha256"] = store.verify(digest)
+        checks["put"] = store.put_bytes(content) == digest
+        if not checks["put"]:
+            raise ValueError("探针上传摘要不匹配。")
         with tempfile.TemporaryDirectory(prefix="mechagent-s3-probe-") as temporary:
             destination = Path(temporary) / "roundtrip.bin"
             store.get_file(digest, destination)
             checks["get_sha256"] = destination.read_bytes() == content
-        checks["list"] = _list_contains_key(client, store, key)
-        if not checks["head_sha256"]:
-            errors.append("对象 metadata 中的 sha256 与内容摘要不一致。")
+        checks["list"] = any(item["Key"] == key for item in store.iter_objects())
         if not checks["get_sha256"]:
             errors.append("对象下载后的内容摘要不一致。")
         if not checks["list"]:
-            errors.append("对象列表未包含刚写入的对象。")
+            errors.append("对象列表未包含已写入的对象。")
         _check_lifecycle(client, store.bucket, require_lifecycle_id, checks, errors)
-    except Exception as exc:  # boto3 异常包含 provider-specific response
-        errors.append(f"对象读回或列表检查失败：{_safe_error(exc)}")
-        checks.setdefault("head_sha256", False)
-        checks.setdefault("get_sha256", False)
-        checks.setdefault("list", False)
+    except Exception as exc:
+        phase = "对象读回或列表检查" if checks["put"] else "对象写入"
+        errors.append(f"{phase}失败：{_safe_error(exc)}")
     finally:
+        # 写入请求报错时，服务端可能已保存探针对象；仍核对随机生成的精确键。
         if not keep_object:
             try:
                 client.delete_object(Bucket=store.bucket, Key=key)
-                checks["delete"] = True
-            except Exception as exc:  # boto3 异常包含 provider-specific response
+                checks["delete"] = store.check_integrity(digest) == "missing"
+                if not checks["delete"]:
+                    errors.append("删除后仍可读取探针对象。")
+            except Exception as exc:
                 checks["delete"] = False
-                errors.append(
-                    "探针对象删除失败；请执行："
-                    f"aws s3api delete-object --bucket {store.bucket} --key {key}"
-                    f"（错误类型：{_safe_error(exc)}）"
-                )
+                errors.append(f"探针对象删除检查失败：{_safe_error(exc)}")
     return {
         "status": "passed" if not errors and all(checks.values()) else "failed",
         "bucket": store.bucket,
@@ -136,27 +136,76 @@ def run_probe(
         "checks": checks,
         "errors": errors,
         "keep_object": keep_object,
+        "lifecycle_rule_id": require_lifecycle_id,
     }
 
 
-def _list_contains_key(client: Any, store: S3ArtifactStore, expected_key: str) -> bool:
-    """分页读取对象前缀，确认目标键存在。"""
+def check_expiration_scope(client: Any, store: S3ArtifactStore) -> dict[str, Any]:
+    """检查当前对象过期规则是否覆盖归档范围，不读取或写入对象。"""
+    conflicts: list[dict[str, Any]] = []
+    errors: list[str] = []
+    prefix = store._object_prefix
+    try:
+        response = client.get_bucket_lifecycle_configuration(Bucket=store.bucket)
+    except Exception as exc:
+        if _s3_error_code(exc) != "NoSuchLifecycleConfiguration":
+            errors.append(f"无法读取桶生命周期配置：{_safe_error(exc)}")
+        rules: Any = []
+    else:
+        rules = response.get("Rules") if isinstance(response, dict) else None
+    if not isinstance(rules, list):
+        errors.append("桶生命周期配置缺少规则列表。")
+    else:
+        for index, rule in enumerate(rules, start=1):
+            try:
+                scope = _expiration_prefix(rule)
+            except ValueError as exc:
+                errors.append(f"生命周期规则 {index} 无法判定：{exc}")
+                continue
+            if scope is not None and (prefix.startswith(scope) or scope.startswith(prefix)):
+                conflicts.append({"index": index, "rule_id": rule.get("ID"), "prefix": scope})
+        if conflicts:
+            errors.append("归档前缀受当前对象过期规则覆盖。")
+    return {
+        "status": "failed" if errors else "passed",
+        "bucket": store.bucket,
+        "prefix": store.prefix,
+        "object_prefix": prefix,
+        "checks": {"archive_expiration_scope": not errors},
+        "conflicting_rules": conflicts,
+        "errors": errors,
+    }
 
-    prefix = f"{store.prefix}/objects/" if store.prefix else "objects/"
-    continuation: str | None = None
-    while True:
-        request: dict[str, Any] = {"Bucket": store.bucket, "Prefix": prefix}
-        if continuation:
-            request["ContinuationToken"] = continuation
-        page = client.list_objects_v2(**request)
-        keys = {str(item.get("Key", "")) for item in page.get("Contents", []) or []}
-        if expected_key in keys:
-            return True
-        if not page.get("IsTruncated"):
-            return False
-        continuation = str(page.get("NextContinuationToken", ""))
-        if not continuation:
-            raise RuntimeError("S3 对象列表缺少 NextContinuationToken。")
+
+def _expiration_prefix(rule: Any) -> str | None:
+    if not isinstance(rule, dict) or rule.get("Status") not in ("Enabled", "Disabled"):
+        raise ValueError("缺少有效的规则状态。")
+    if rule["Status"] == "Disabled" or "Expiration" not in rule:
+        return None
+    expiry = rule["Expiration"]
+    if not isinstance(expiry, dict):
+        raise ValueError("过期条件无效。")
+    if "Days" not in expiry and "Date" not in expiry:
+        if set(expiry) == {"ExpiredObjectDeleteMarker"} and isinstance(
+            expiry["ExpiredObjectDeleteMarker"], bool
+        ):
+            # 删除过期标记不删除可读取的当前对象。
+            return None
+        raise ValueError("过期时间条件无法识别。")
+    if "Filter" not in rule:
+        prefix = rule.get("Prefix", "")
+    else:
+        criteria = rule["Filter"]
+        if not isinstance(criteria, dict):
+            raise ValueError("过滤条件无效。")
+        conditions = criteria.get("And", criteria)
+        if not isinstance(conditions, dict):
+            raise ValueError("组合过滤条件无效。")
+        # 分析归档范围时，标签和对象大小可能满足匹配条件，不能据此排除过期。
+        prefix = conditions.get("Prefix", "")
+    if not isinstance(prefix, str):
+        raise ValueError("前缀过滤条件无效。")
+    return prefix
 
 
 def write_probe_evidence(result: dict[str, Any], output_dir: Path) -> Path:
@@ -175,12 +224,12 @@ def write_probe_evidence(result: dict[str, Any], output_dir: Path) -> Path:
 
 
 def _safe_error(exc: Exception) -> str:
-    response = getattr(exc, "response", None)
-    if isinstance(response, dict):
-        error = response.get("Error")
-        if isinstance(error, dict) and error.get("Code"):
-            return f"{type(exc).__name__}({error['Code']})"
-    return type(exc).__name__
+    if isinstance(exc, ArtifactTransferError):
+        if not isinstance(exc.__cause__, Exception):
+            return str(exc)
+        exc = exc.__cause__
+    code = _s3_error_code(exc)
+    return f"{type(exc).__name__}({code})" if code else type(exc).__name__
 
 
 def _check_lifecycle(
@@ -191,7 +240,6 @@ def _check_lifecycle(
     errors: list[str],
 ) -> None:
     if not required_id:
-        checks["lifecycle_policy"] = True
         return
     try:
         response = client.get_bucket_lifecycle_configuration(Bucket=bucket)

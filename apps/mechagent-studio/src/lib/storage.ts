@@ -3,10 +3,10 @@ import {
   HISTORY_REPORT_CHAR_LIMIT,
   HISTORY_STORAGE_FALLBACK_ITEMS,
   HISTORY_STORAGE_KEY,
-  MAX_HISTORY_ITEMS,
-  PERCENT_FORMATTER
+  MAX_HISTORY_ITEMS
 } from "./constants";
-import { formatHistoryTime, formatNumber, isRecord } from "./format";
+import { formatHistoryTime, isRecord } from "./format";
+import { referenceErrorItem, taskResultValue } from "./results";
 import type { RunHistoryItem } from "./uiTypes";
 
 export function createHistoryItem(request: string, result: StudioRunResponse): RunHistoryItem {
@@ -148,8 +148,12 @@ function compactHistoryTask(task: TaskSummary): TaskSummary {
           reference: task.solver_result.reference,
           relative_error: task.solver_result.relative_error,
           tolerance: task.solver_result.tolerance,
+          absolute_error: task.solver_result.absolute_error,
+          absolute_tolerance: task.solver_result.absolute_tolerance,
+          verification_step: task.solver_result.verification_step,
           passed: task.solver_result.passed,
           verification_status: task.solver_result.verification_status,
+          case_verification_status: task.solver_result.case_verification_status,
           equilibrium: task.solver_result.equilibrium
             ? {
                 status: task.solver_result.equilibrium.status,
@@ -265,11 +269,12 @@ export function historyMeta(item: RunHistoryItem) {
   const task = item.result.summary.tasks?.[0];
   const solver = task?.solver_result;
   const parts = [formatHistoryTime(item.createdAt)];
-  if (solver?.predicted !== undefined && solver.predicted !== null) {
-    parts.push(`${formatNumber(solver.predicted)} ${solver.unit ?? ""}`.trim());
+  if (task && solver?.predicted != null) {
+    parts.push(taskResultValue(task));
   }
-  if (solver?.relative_error !== undefined && solver.relative_error !== null) {
-    parts.push(PERCENT_FORMATTER.format(solver.relative_error));
+  const error = referenceErrorItem(solver).value;
+  if (error !== "N/A") {
+    parts.push(error);
   }
   return parts.join(" · ");
 }

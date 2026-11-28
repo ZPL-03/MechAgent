@@ -14,14 +14,17 @@ from typing import Any, Literal, cast
 
 import gmsh
 
+from mechagent.core.adapters.gmsh_cad_surface import tessellate_cad_surfaces
 from mechagent.core.cad import (
     AbstractCADKernel,
     CADGeometrySummary,
     CADPartSummary,
+    CADSurfacePreview,
     CADTopologyEntity,
     RegionCandidate,
 )
 from mechagent.core.exceptions import CADError
+from mechagent.core.paths import file_sha256
 
 _FORMAT_BY_SUFFIX = {
     ".step": "step",
@@ -99,14 +102,22 @@ class GmshCADKernel(AbstractCADKernel):
             CADError: 当 gmsh 导入或几何度量失败时抛出。
         """
 
-        source: Path = shape
+        return self._summarize(shape, include_surface=False)[0]
+
+    def summarize_with_surface(
+        self, shape: Any
+    ) -> tuple[CADGeometrySummary, CADSurfacePreview | None, str | None]:
+        return self._summarize(shape, include_surface=True)
+
+    def _summarize(
+        self, source: Path, *, include_surface: bool
+    ) -> tuple[CADGeometrySummary, CADSurfacePreview | None, str | None]:
         source_format = _FORMAT_BY_SUFFIX.get(source.suffix.lower(), source.suffix.lstrip("."))
         gmsh.initialize(interruptible=False)
         try:
             gmsh.option.setNumber("General.Terminal", 0)
             gmsh.model.add("mechagent_cad")
-            gmsh.model.occ.importShapes(str(source))
-            gmsh.model.occ.synchronize()
+            _import_occ_shape(source)
             initial_solids = gmsh.model.getEntities(3)
             healing_applied = self.config.healing and len(initial_solids) == 1
             if healing_applied:
@@ -124,9 +135,9 @@ class GmshCADKernel(AbstractCADKernel):
             parts = _part_summaries(topology)
             region_candidates = _face_region_candidates(topology, bbox, parts)
             topology_digest = _topology_digest(topology)
-            return CADGeometrySummary(
+            summary = CADGeometrySummary(
                 source_format=source_format,
-                source_sha256=_sha256_file(source),
+                source_sha256=file_sha256(source),
                 topology_digest=topology_digest,
                 bbox_min=(bbox[0], bbox[1], bbox[2]),
                 bbox_max=(bbox[3], bbox[4], bbox[5]),
@@ -135,12 +146,19 @@ class GmshCADKernel(AbstractCADKernel):
                 solid_count=len(solids),
                 face_count=len(faces),
                 edge_count=len(edges),
-                watertight=_is_watertight(faces),
+                watertight=_solids_are_watertight(solids, faces),
                 healing_applied=healing_applied,
                 topology_entities=topology,
                 parts=parts,
                 region_candidates=region_candidates,
             )
+            if not include_surface:
+                return summary, None, None
+            try:
+                return summary, tessellate_cad_surfaces(summary), None
+            except CADError as exc:
+                # 离散失败不否定 OCC 的几何摘要；面清单仍可用于明确选择。
+                return summary, None, str(exc)
         except CADError:
             raise
         except Exception as exc:  # gmsh/OCC 异常归一化为 CADError
@@ -148,6 +166,14 @@ class GmshCADKernel(AbstractCADKernel):
             raise CADError(msg) from exc
         finally:
             gmsh.finalize()
+
+
+def _import_occ_shape(source: Path) -> None:
+    """将 CAD 文件导入统一的毫米坐标，供摘要和网格读取。"""
+
+    gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
+    gmsh.model.occ.importShapes(str(source))
+    gmsh.model.occ.synchronize()
 
 
 def _topology_entities(
@@ -206,6 +232,16 @@ def _topology_entities(
         entity.model_copy(update={"children": children_by_id[entity.stable_id]})
         for entity in entities
     ]
+
+
+def _solids_are_watertight(solids: list[tuple[int, int]], faces: list[tuple[int, int]]) -> bool:
+    if not solids:
+        return _is_watertight(faces)
+    # 共享面分别属于两个封闭外壳，汇总所有面的边次数会误判连接边。
+    shells = [gmsh.model.getBoundary([solid], oriented=False) for solid in solids]
+    return {face for shell in shells for face in shell} == set(faces) and all(
+        _is_watertight(shell) for shell in shells
+    )
 
 
 def _is_watertight(faces: list[tuple[int, int]]) -> bool:
@@ -280,14 +316,6 @@ def _topology_digest(topology: list[CADTopologyEntity]) -> str:
     ).hexdigest()
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _face_region_candidates(
     topology: list[CADTopologyEntity],
     bbox: tuple[float, float, float, float, float, float],
@@ -301,6 +329,10 @@ def _face_region_candidates(
     for part in parts:
         for face_id in part.face_ids:
             part_by_face.setdefault(face_id, set()).add(part.part_id)
+    if parts:
+        faces = [face for face in faces if len(part_by_face.get(face.stable_id, ())) == 1]
+    if not faces:
+        return []
     candidates: list[RegionCandidate] = []
     for axis, (low, high) in zip(("x", "y", "z"), bounds, strict=True):
         extent = max(high - low, 1.0e-12)

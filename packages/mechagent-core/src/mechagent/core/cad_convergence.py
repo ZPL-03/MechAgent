@@ -6,10 +6,17 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping
-from typing import Literal
+from collections.abc import Iterable, Mapping
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from mechagent.core.compare import (
+    BackendStepComparison,
+    SampledElementTolerance,
+    compare_backend_step_fields,
+)
+from mechagent.core.field_sampling import CommonPointPlan
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -217,3 +224,99 @@ def evaluate_cad_mesh_convergence(
         status=status,
         failure_reasons=failures,
     )
+
+
+class CADSampledMeshChange(BaseModel):
+    """相邻网格的一次共同点比较，档位从 1 开始编号。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    coarse_level: int = Field(ge=1)
+    fine_level: int = Field(ge=2)
+    comparison: BackendStepComparison
+
+
+class CADSampledConvergenceReport(BaseModel):
+    """同一求解器在指定点集及求解帧上的离散变化。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    backend: str = Field(min_length=1)
+    level_count: int = Field(ge=2)
+    status: Literal["passed", "failed", "unverified"]
+    reason: str | None = None
+    changes: list[CADSampledMeshChange]
+
+
+def evaluate_cad_sampled_convergence(
+    *,
+    backend: str,
+    results: Iterable[dict[str, Any]],
+    sampling: CommonPointPlan,
+    tolerance: SampledElementTolerance,
+) -> CADSampledConvergenceReport:
+    """使用同一后端由粗到细的四面体结果，逐帧判断固定点场量是否稳定。"""
+
+    changes = []
+    coarse: dict[str, Any] | None = None
+    level_count = 0
+    for level_count, fine in enumerate(results, start=1):
+        if coarse is not None:
+            changes.append(
+                CADSampledMeshChange(
+                    coarse_level=level_count - 1,
+                    fine_level=level_count,
+                    comparison=_compare_sampled_mesh_change(
+                        coarse, fine, backend, sampling, tolerance
+                    ),
+                )
+            )
+        coarse = fine
+    if level_count < 2:
+        raise ValueError("共同点网格评价至少需要两组结果。")
+    statuses = {change.comparison.status for change in changes}
+    status: Literal["passed", "failed", "unverified"]
+    reason = None
+    if "failed" in statuses:
+        status, reason = "failed", "adjacent_mesh_comparison_failed"
+    elif "unverified" in statuses:
+        status, reason = "unverified", "adjacent_mesh_comparison_unverified"
+    elif level_count < 3:
+        # 一次低于阈值的相邻变化不能证明连续加密下的稳定性。
+        status, reason = "unverified", "three_mesh_levels_required"
+    else:
+        status = "passed"
+    return CADSampledConvergenceReport(
+        backend=backend, level_count=level_count, status=status, reason=reason, changes=changes
+    )
+
+
+def _compare_sampled_mesh_change(
+    coarse: dict[str, Any],
+    fine: dict[str, Any],
+    backend: str,
+    sampling: CommonPointPlan,
+    tolerance: SampledElementTolerance,
+) -> BackendStepComparison:
+    report = compare_backend_step_fields(
+        coarse,
+        fine,
+        left_backend=backend,
+        right_backend=backend,
+        field_source="sampled_element_fields",
+        sampling=sampling,
+        tolerance=tolerance,
+    )
+    # 有采样证据时两侧连接关系已经过校验，单元数量才能用于判定顺序。
+    for frame in report.steps:
+        evidence = frame.comparison.element_samples
+        if evidence is None:
+            continue
+        if evidence.left_mesh_digest == evidence.right_mesh_digest or (
+            evidence.left_cad_mesh_sha256 == evidence.right_cad_mesh_sha256
+        ):
+            report.status, report.reason = "failed", "identical_refinement_meshes"
+        elif len(coarse["elements"]) >= len(fine["elements"]):
+            report.status, report.reason = "failed", "non_increasing_element_count"
+        break
+    return report

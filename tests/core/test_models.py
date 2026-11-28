@@ -452,6 +452,15 @@ def test_simulation_case_converts_declared_units_to_solver_baseline() -> None:
     assert restored.metadata["canonical_coordinate_system"]["origin"] == [1000.0, 2000.0, 3000.0]
 
 
+def test_normal_pressure_direction_is_derived_from_the_mesh() -> None:
+    normal_pressure = LoadSpec(type=LoadType.NORMAL_PRESSURE, region="bore", magnitude=-2.0)
+    assert LoadSpec.model_validate_json(normal_pressure.model_dump_json()) == normal_pressure
+    with pytest.raises(ValidationError, match="不接受指定的方向向量"):
+        LoadSpec(type=LoadType.NORMAL_PRESSURE, region="bore", magnitude=2.0, direction=(1, 0, 0))
+    with pytest.raises(ValidationError, match="不能是零向量"):
+        LoadSpec(type=LoadType.PRESSURE, region="bore", magnitude=2.0)
+
+
 def test_unit_conversion_scales_load_quantities_by_physical_dimension() -> None:
     params = tc01_model_params()
     model = params.model_copy(
@@ -467,6 +476,7 @@ def test_unit_conversion_scales_load_quantities_by_physical_dimension() -> None:
                     type=LoadType.DISPLACEMENT, magnitude=1.0, region="tip", direction=(1, 0, 0)
                 ),
                 LoadSpec(type=LoadType.MOMENT, magnitude=1.0, region="tip", direction=(0, 0, 1)),
+                LoadSpec(type=LoadType.NORMAL_PRESSURE, magnitude=-1.0, region="bore"),
             ]
         }
     )
@@ -477,6 +487,7 @@ def test_unit_conversion_scales_load_quantities_by_physical_dimension() -> None:
     assert converted.loads[1].magnitude == pytest.approx(0.001)
     assert converted.loads[2].magnitude == pytest.approx(1000.0)
     assert converted.loads[3].magnitude == pytest.approx(1_000_000.0)
+    assert converted.loads[4].magnitude == pytest.approx(-0.001)
 
 
 def test_solver_run_summary_keeps_structured_and_extended_fields() -> None:

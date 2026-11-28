@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
 import pytest
 
 from mechagent.core import (
@@ -10,6 +13,7 @@ from mechagent.core import (
 )
 from mechagent.core.exceptions import SolverError
 from mechagent.core.models import LoadStepSpec, ResultFieldSpec, SimulationCase
+from mechagent.core.paths import file_sha256
 from mechagent.core.validation import tc01_model_params, tc03_model_params
 
 
@@ -97,6 +101,31 @@ def test_result_fields_include_separate_physical_case_digest() -> None:
     assert compute_physical_case_digest(alternate) == compute_physical_case_digest(case)
 
 
+def test_execution_case_digest_binds_mesh_content_across_work_directories(tmp_path: Path) -> None:
+    first_path, other_path = tmp_path / "first.inp", tmp_path / "other.inp"
+    first_path.write_bytes(b"*NODE\n1,0,0,0\n")
+    other_path.write_bytes(first_path.read_bytes())
+    base = _case()
+    left = base.model_copy(
+        update={"model": base.model.model_copy(update={"mesh_file": first_path})}
+    )
+    right = base.model_copy(
+        update={"model": base.model.model_copy(update={"mesh_file": other_path})}
+    )
+    digest = compute_physical_case_digest(left, input_mesh_sha256=file_sha256(first_path))
+    assert compute_case_digest(left) != compute_case_digest(right)
+    assert compute_physical_case_digest(right, input_mesh_sha256=file_sha256(other_path)) == digest
+    other_path.write_bytes(b"*NODE\n1,0,0,1\n")
+    assert compute_physical_case_digest(right, input_mesh_sha256=file_sha256(other_path)) != digest
+
+
+def test_unpaired_case_reproduces_archived_digest() -> None:
+    # 无边配对的标准案例采用既有序列化摘要，便于复核历史结果。
+    assert compute_case_digest(_case()) == (
+        "64cc4a89e91fedddfb2faa4d45366d71b30182d25752affd8cda2081bf6cc2c6"
+    )
+
+
 def test_result_fields_reject_declared_mesh_digest_mismatch() -> None:
     with pytest.raises(SolverError, match="mesh_digest"):
         attach_case_result_fields(
@@ -157,6 +186,33 @@ def test_result_fields_reject_incomplete_multistep_history() -> None:
             },
             case,
         )
+
+
+def test_initial_frame_cannot_supply_terminal_result() -> None:
+    case = _case().model_copy(
+        update={
+            "load_steps": [
+                LoadStepSpec(step_id="first", sequence=1),
+                LoadStepSpec(step_id="last", sequence=2),
+            ]
+        }
+    )
+    fields = {
+        "displacement": {"location": "node", "values": {"1": [0, 0, 0]}},
+        "stress": {"location": "node", "values": {"1": [0, 0, 0, 0, 0, 0]}},
+    }
+    first = {"step_name": "first", "frame_index": 1, "frame_role": "solution", **fields}
+    initial = {"step_name": "last", "frame_index": 0, "frame_role": "initial"}
+    with pytest.raises(SolverError, match="分析步 last 缺少结束解帧"):
+        attach_case_result_fields({"fields": fields, "field_history": [first, initial]}, case)
+
+    terminal = {"step_name": "last", "frame_index": 1, "frame_role": "solution", **fields}
+    attached = attach_case_result_fields(
+        {"fields": fields, "field_history": [first, initial, terminal]}, case
+    )
+    last_step = attached["result_steps"][-1]
+    assert last_step["frames"][0]["fields"] == {}
+    assert last_step["fields"]["u_mag"]["values"] == {"1": 0.0}
 
 
 def test_result_fields_select_strain_volume_and_global_energy() -> None:
@@ -326,6 +382,87 @@ def test_step_results_only_contain_fields_declared_by_that_step() -> None:
 
     assert list(extracted["step_results"][0]["fields"]) == ["u_mag"]
     assert list(extracted["step_results"][1]["fields"]) == ["s_mises"]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"total_time": 0.625},
+        {"total_time": None},
+        {"total_time": True},
+        {"frame_role": "initial"},
+        {"frame_index": 2},
+    ],
+)
+def test_single_increment_history_rejects_incomplete_or_wrong_end_frame(
+    overrides: dict[str, Any],
+) -> None:
+    case = _case().model_copy(
+        update={
+            "result_fields": [],
+            "load_steps": [
+                LoadStepSpec(step_id="load", duration=0.25),
+                LoadStepSpec(step_id="unload", sequence=2, duration=0.5, load_scale=0),
+            ],
+        }
+    )
+    history = [
+        {"step_index": 1, "frame_index": 1, "frame_role": "solution", "total_time": 0.25},
+        {"step_index": 2, "frame_index": 0, "frame_role": "initial", "total_time": 0.25},
+        {"step_index": 2, "frame_index": 1, "frame_role": "solution", "total_time": 0.75},
+    ]
+    result = attach_case_result_fields(
+        {"field_history": history}, case, output_schedule_time_rtol=1e-7
+    )
+    assert result["result_steps"][1]["frames"][1]["total_time"] == 0.75
+    history[-1].update(overrides)
+    with pytest.raises(SolverError, match="累计时间"):
+        attach_case_result_fields({"field_history": history}, case, output_schedule_time_rtol=1e-7)
+
+
+@pytest.mark.parametrize(
+    "fault", [None, "missing_sample", "missing_end", "extra_sample", "missing_field"]
+)
+def test_fixed_output_schedule_checks_sampled_and_final_increments(fault: str | None) -> None:
+    case = _case().model_copy(
+        update={
+            "result_fields": [ResultFieldSpec(name="u", quantity="U", location="node")],
+            "load_steps": [
+                LoadStepSpec(step_id="load", duration=1.25, increments=5, output_interval=2)
+            ],
+        }
+    )
+    displacement = {"location": "node", "values": {"1": [0.0, 0.0, 0.1]}}
+    frames = [
+        {
+            "step_name": "load",
+            "frame_index": index,
+            "total_time": index * 0.25,
+            "frame_role": "solution" if index else "initial",
+            "displacement": displacement,
+        }
+        for index in (0, 2, 4, 5)
+    ]
+    if fault == "missing_sample":
+        frames.pop(1)
+    elif fault == "missing_end":
+        frames.pop()
+    elif fault == "extra_sample":
+        frames.insert(1, dict(frames[1], frame_index=1, total_time=0.25))
+    elif fault == "missing_field":
+        del frames[1]["displacement"]
+    extracted = {"fields": {"displacement": displacement}, "field_history": frames}
+    if fault is not None:
+        with pytest.raises(SolverError, match="输出帧|结果字段"):
+            attach_case_result_fields(extracted, case, output_schedule_time_rtol=2e-7)
+    else:
+        result = attach_case_result_fields(extracted, case, output_schedule_time_rtol=2e-7)
+        assert [frame["frame_index"] for frame in result["step_results"][0]["frames"]] == [
+            0,
+            2,
+            4,
+            5,
+        ]
 
 
 def test_named_step_history_follows_declared_sequence() -> None:

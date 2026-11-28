@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from mechagent.config import MechAgentConfig
+from mechagent.core.structured_hex import STRUCTURED_LAYOUT_FIELDS
 from mechagent.orchestrator.agents import (
     AnalystAgent,
     DesignerAgent,
@@ -18,6 +19,7 @@ from mechagent.orchestrator.agents.designer import DesignerAgentError
 from mechagent.orchestrator.ids import new_run_id
 from mechagent.orchestrator.models import ErrorRecord, TaskItem, TaskRunRecord, WorkflowResult
 from mechagent.orchestrator.progress import StageName, emit_progress
+from mechagent.orchestrator.structured_case import PreparedStructuredCase
 
 
 class SequentialWorkflow:
@@ -62,37 +64,34 @@ class SequentialWorkflow:
         work_dir = work_dir or self.config.output.output_dir / new_run_id(request)
         work_dir.mkdir(parents=True, exist_ok=True)
         planner = PlannerAgent(self.config)
-        designer = DesignerAgent(self.config)
-        analyst = AnalystAgent(self.config)
-        reporter = ReporterAgent(self.config)
-
-        records: list[TaskRunRecord] = []
-        errors: list[ErrorRecord] = []
         emit_progress("planner", "running", _stage_message("planner", "running"))
         try:
             tasks = planner.plan(request)
         except Exception as exc:
             emit_progress("planner", "failed", _stage_message("planner", "failed"))
             error = ErrorRecord.from_exception("planner", exc)
-            errors.append(error)
-            records.append(_request_failure_record(error))
-            emit_progress("reporter", "running", _stage_message("reporter", "running"))
-            report, reporter_trace = reporter.render_with_trace(records)
-            report_path = work_dir / "report.md"
-            report_path.write_text(report, encoding="utf-8")
-            emit_progress("reporter", "complete", _stage_message("reporter", "complete"))
-            return WorkflowResult(
-                success=False,
-                request=request,
-                tasks=records,
-                report=report,
-                work_dir=work_dir,
-                report_path=report_path,
-                errors=errors,
-                reporter_llm_trace=reporter_trace,
-            )
+            return self._report(request, work_dir, [_request_failure_record(error)], [error])
         emit_progress("planner", "complete", _stage_message("planner", "complete"))
+        return self._execute_tasks(request, tasks, work_dir)
 
+    def run_case(self, prepared: PreparedStructuredCase, *, work_dir: Path) -> WorkflowResult:
+        """将已通过预检的案例交给共用的网格、求解和报告链路。"""
+
+        emit_progress("planner", "complete", "已读取结构化案例。")
+        return self._execute_tasks(prepared.case.case_id, [prepared.task], work_dir, prepared)
+
+    def _execute_tasks(
+        self,
+        request: str,
+        tasks: list[TaskItem],
+        work_dir: Path,
+        prepared: PreparedStructuredCase | None = None,
+    ) -> WorkflowResult:
+        designer = DesignerAgent(self.config) if prepared is None else None
+        analyst = AnalystAgent(self.config)
+        solver_name = prepared.solver if prepared else None
+        records: list[TaskRunRecord] = []
+        errors: list[ErrorRecord] = []
         for task in tasks:
             task_work_dir = work_dir / task.task_id
             task_work_dir.mkdir(parents=True, exist_ok=True)
@@ -103,17 +102,26 @@ class SequentialWorkflow:
             current_node = "designer"
             try:
                 emit_progress("designer", "running", _stage_message("designer", "running"))
-                design_output = designer.design_with_trace(task)
-                model_params = design_output.simulation_case.attach_region_contract(
-                    design_output.model_params
-                )
+                if prepared is not None:
+                    case = prepared.case
+                    model_params = case.model
+                else:
+                    assert designer is not None
+                    design_output = designer.design_with_trace(task)
+                    case = design_output.simulation_case
+                    model_params = design_output.model_params
+                    record.designer_llm_trace = design_output.designer_llm_trace
+                model_params = case.attach_region_contract(model_params)
                 record.model_params = model_params
-                record.simulation_case = design_output.simulation_case
-                record.designer_llm_trace = design_output.designer_llm_trace
+                record.simulation_case = case
                 emit_progress("designer", "complete", _stage_message("designer", "complete"))
                 current_node = "mesh"
                 emit_progress("mesh", "running", _stage_message("mesh", "running"))
-                mesh_output = mesh_agent.generate_with_trace(model_params, task)
+                mesh_output = mesh_agent.generate_with_trace(
+                    model_params,
+                    task,
+                    mesher_name=prepared.mesher if prepared is not None else None,
+                )
                 mesh_result = mesh_output.mesh_result
                 if mesh_output.model_params is not None:
                     model_params = mesh_output.model_params
@@ -127,6 +135,28 @@ class SequentialWorkflow:
                 if not mesh_result.success:
                     msg = mesh_result.error_message or "网格生成失败，求解阶段无法继续。"
                     raise ValueError(msg)
+                if prepared is not None:
+                    if prepared.node_count is not None and (
+                        mesh_result.metadata.get("node_count") != prepared.node_count
+                        or mesh_result.metadata.get("element_count") != prepared.element_count
+                        or any(
+                            mesh_result.metadata.get(key) != prepared.mesh_layout.get(key)
+                            for key in STRUCTURED_LAYOUT_FIELDS
+                        )
+                    ):
+                        raise ValueError("实际网格划分与案例预检不一致，不能启动求解。")
+                    # CAD 的实际规模由网格器返回，超过边界的网格保留证据但不启动求解器。
+                    if prepared.node_count is None:
+                        for key, limit in (
+                            ("node_count", prepared.output_budget.max_nodes),
+                            ("element_count", prepared.output_budget.max_elements),
+                        ):
+                            if limit is not None:
+                                count = mesh_result.metadata.get(key)
+                                if type(count) is not int or not 0 < count <= limit:
+                                    raise ValueError(
+                                        f"网格 {key} 缺失或超过 {limit}，不能启动求解。"
+                                    )
                 emit_progress("mesh", "complete", _stage_message("mesh", "complete"))
                 current_node = "solver"
                 emit_progress("solver", "running", _stage_message("solver", "running"))
@@ -135,6 +165,7 @@ class SequentialWorkflow:
                     model_params,
                     mesh_result,
                     record.simulation_case,
+                    solver_name=solver_name,
                 )
                 record.solver_result = solver_result
                 emit_progress("solver", "complete", _stage_message("solver", "complete"))
@@ -163,13 +194,20 @@ class SequentialWorkflow:
                         task,
                         record.model_params,
                         record.mesh_result,
+                        solver_name=solver_name,
                     )
                 record.error = error
             records.append(record)
 
+        return self._report(request, work_dir, records, errors)
+
+    def _report(
+        self, request: str, work_dir: Path, records: list[TaskRunRecord], errors: list[ErrorRecord]
+    ) -> WorkflowResult:
         success = (
             not errors and bool(records) and all(record.solver_result.success for record in records)
         )
+        reporter = ReporterAgent(self.config)
         emit_progress("reporter", "running", _stage_message("reporter", "running"))
         report, reporter_trace = reporter.render_with_trace(records)
         report_path = work_dir / "report.md"

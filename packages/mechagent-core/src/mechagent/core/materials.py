@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Optional
 
@@ -78,8 +79,12 @@ BUILTIN_MATERIALS = (
 )
 
 
+class AmbiguousMaterialError(ValueError):
+    """同一材料槽位匹配到多个目录条目。"""
+
+
 def match_builtin_material(text: str) -> Optional[MaterialSpec]:
-    """从自然语言文本匹配内置材料。
+    """从自然语言文本匹配唯一的内置材料。
 
     Args:
         text: 用户自然语言文本。
@@ -88,6 +93,7 @@ def match_builtin_material(text: str) -> Optional[MaterialSpec]:
         Optional[MaterialSpec]: 匹配成功返回材料参数，未匹配返回 None。
 
     Raises:
+        AmbiguousMaterialError: 当文本包含不同材料的别名时抛出。
         pydantic.ValidationError: 当材料目录数据非法时抛出。
 
     Example:
@@ -96,7 +102,19 @@ def match_builtin_material(text: str) -> Optional[MaterialSpec]:
     """
 
     normalized = text.lower()
-    for material in BUILTIN_MATERIALS:
-        if any(alias in text or alias in normalized for alias in material.aliases):
-            return material.to_spec()
-    return None
+    matches = [
+        material
+        for material in BUILTIN_MATERIALS
+        if any(_matches_alias(normalized, alias.lower()) for alias in material.aliases)
+    ]
+    if len(matches) > 1:
+        names = "、".join(material.material_id for material in matches)
+        raise AmbiguousMaterialError(f"材料匹配到多个目录条目: {names}。")
+    return matches[0].to_spec() if matches else None
+
+
+def _matches_alias(text: str, alias: str) -> bool:
+    if alias.isascii():
+        # 牌号和英文别名单独成词，几何长度 6061mm 不是材料 6061。
+        return re.search(rf"(?<![a-z0-9_]){re.escape(alias)}(?![a-z0-9_])", text) is not None
+    return alias in text

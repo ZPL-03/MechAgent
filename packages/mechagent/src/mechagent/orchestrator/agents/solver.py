@@ -46,6 +46,8 @@ class SolverAgent:
         model_params: ModelParams,
         mesh_result: MeshResult | None = None,
         simulation_case: SimulationCase | None = None,
+        *,
+        solver_name: str | None = None,
     ) -> SolverRunSummary:
         """执行求解。
 
@@ -53,6 +55,8 @@ class SolverAgent:
             task: 任务描述。
             model_params: 结构化仿真参数。
             mesh_result: MeshAgent 生成的网格结果。
+            simulation_case: 求解使用的分析步和场量契约。
+            solver_name: 结构化案例选择的注册名；空值使用能力配置。
 
         Returns:
             SolverRunSummary: 求解摘要。
@@ -82,7 +86,7 @@ class SolverAgent:
             msg = "SolverAgent 需要 TaskItem.capability_id 选择结果评价器。"
             raise ValueError(msg)
         capability = get_capability(task.capability_id)
-        solver_name = capability.solver_name or self.config.solver.default
+        solver_name = solver_name or self._solver_name(task)
         solver = create_solver(
             solver_name,
             self._solver_config(solver_name),
@@ -90,6 +94,11 @@ class SolverAgent:
         if simulation_case is not None:
             simulation_case = simulation_case.model_copy(update={"model": model_params})
             result = solver.run_case(simulation_case)
+            # 兼容摘要使用末步载荷；逐步评价同时接收完整的执行案例。
+            final_step = max(simulation_case.load_steps, key=lambda step: step.sequence)
+            model_params = simulation_case.to_step_model_params(final_step.step_id)
+            if len(simulation_case.load_steps) > 1:
+                result["verification_step"] = final_step.step_id
         else:
             result = solver.run(model_params)
         trace = self.advisor.advise(
@@ -110,6 +119,7 @@ class SolverAgent:
                 solver_name=solver_name,
                 task_case_id=task.case_id,
                 task_title=task.title,
+                simulation_case=simulation_case,
             )
         )
         return SolverRunSummary.from_mapping(evaluated)
@@ -119,6 +129,8 @@ class SolverAgent:
         task: TaskItem,
         model_params: ModelParams,
         mesh_result: MeshResult | None = None,
+        *,
+        solver_name: str | None = None,
     ) -> SolverRunSummary:
         """生成求解阶段失败时的结构化摘要。"""
 
@@ -128,7 +140,7 @@ class SolverAgent:
             success=False,
             model_case_id=model_params.case_id or task.case_id,
             verification_status="failed",
-            solver=self._solver_name(task),
+            solver=solver_name or self._solver_name(task),
             task_title=task.title,
             mesh_file=mesh_file,
             mesh_metadata=mesh_metadata,

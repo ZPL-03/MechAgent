@@ -24,6 +24,7 @@ from mechagent.core.models import (
 )
 from mechagent.core.validation import tc01_model_params
 from mechagent.orchestrator.agents import DesignerAgent, PlannerAgent
+from mechagent.orchestrator.agents.designer import DesignerAgentError
 from mechagent.orchestrator.capabilities import (
     SimulationCapability,
     all_capabilities,
@@ -34,8 +35,8 @@ from mechagent.orchestrator.capabilities import (
     unregister_capability,
 )
 from mechagent.orchestrator.evaluation import ResultEvaluationContext
-from mechagent.orchestrator.intent import SimulationIntent
-from mechagent.orchestrator.models import TaskItem
+from mechagent.orchestrator.intent import RequestInputError, SimulationIntent
+from mechagent.orchestrator.models import ErrorRecord, TaskItem
 
 _COMPOUND_STATIC_REQUEST = (
     "求解梁长1000mm、截面20mmx40mm、材料钢的悬臂梁，一端固支，"
@@ -345,7 +346,7 @@ def test_designer_uses_capability_llm_contract_for_custom_capability(
         title="单元测试壳 LLM 能力",
         analysis_type="static",
         physics_domain="structural",
-        parser=_llm_only_parser,
+        parser=_unit_test_shell_parser,
         matcher=lambda request: "unit-test-shell-llm" in request,
         geometry_detector=lambda _request: "shell",
         evaluator=_unit_test_evaluator,
@@ -367,12 +368,12 @@ def test_designer_uses_capability_llm_contract_for_custom_capability(
         assert output.designer_llm_trace.error is None
         assert output.model_params.geometry.type is GeometryType.SHELL
         assert output.model_params.case_id == "UNIT-SHELL"
-        assert output.model_params.metadata["source"] == "llm_structured"
+        assert output.model_params.geometry.dimensions["length"] == 100.0
     finally:
         unregister_capability("unit_test_shell_llm")
 
 
-def test_designer_uses_llm_params_when_intent_has_missing_fields(
+def test_designer_requires_custom_capability_parser_to_supply_physical_inputs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fake_completion(prompt: str, _config: object) -> str:
@@ -383,10 +384,10 @@ def test_designer_uses_llm_params_when_intent_has_missing_fields(
     capability = SimulationCapability(
         capability_id="unit_test_shell_llm_missing_intent",
         task_case_id="UNIT-TEST-SHELL-LLM-MISSING-INTENT",
-        title="单元测试壳 LLM 缺参补齐能力",
+        title="单元测试壳缺参能力",
         analysis_type="static",
         physics_domain="structural",
-        parser=_llm_only_parser,
+        parser=_incomplete_shell_parser,
         matcher=lambda request: "unit-test-shell-llm-missing" in request,
         geometry_detector=lambda _request: "shell",
         evaluator=_unit_test_evaluator,
@@ -398,25 +399,18 @@ def test_designer_uses_llm_params_when_intent_has_missing_fields(
         llm=LLMSettings(base_url="https://example.com/v1", api_key="key", model="demo"),
     )
     task = _unit_test_task(capability, "unit-test-shell-llm-missing")
-    assert task.intent is not None
-    task = task.model_copy(
-        update={
-            "intent": task.intent.model_copy(
-                update={"missing_fields": ["壳厚", "载荷"], "confidence": 0.75}
-            )
-        }
-    )
-
     register_capability(capability)
     try:
-        output = DesignerAgent(config).design_with_trace(task)
+        with pytest.raises(DesignerAgentError) as raised:
+            DesignerAgent(config).design_with_trace(task)
 
-        assert output.designer_llm_trace.used is True
-        assert output.designer_llm_trace.error is None
-        assert output.model_params.geometry.type is GeometryType.SHELL
-        assert output.model_params.case_id == "UNIT-SHELL"
+        trace = raised.value.llm_trace
+        assert trace is not None and trace.used and trace.error is None
+        error = ErrorRecord.from_exception("designer", raised.value)
+        assert error.code == "missing_required_inputs"
+        assert error.missing_fields == ["壳厚", "载荷"]
     finally:
-        unregister_capability("unit_test_shell_llm_missing_intent")
+        unregister_capability(capability.capability_id)
 
 
 def test_designer_rejects_parser_model_case_outside_capability_declaration() -> None:
@@ -441,7 +435,7 @@ def test_designer_rejects_parser_model_case_outside_capability_declaration() -> 
         unregister_capability("unit_test_model_case_contract")
 
 
-def test_designer_rejects_llm_model_case_outside_capability_declaration(
+def test_designer_audits_llm_case_outside_capability_declaration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fake_completion(prompt: str, _config: object) -> str:
@@ -455,7 +449,7 @@ def test_designer_rejects_llm_model_case_outside_capability_declaration(
         title="单元测试 LLM 模型编号契约",
         analysis_type="static",
         physics_domain="structural",
-        parser=_llm_only_parser,
+        parser=_unit_test_shell_parser,
         matcher=lambda request: "unit-test-llm-model-case" in request,
         geometry_detector=lambda _request: "shell",
         evaluator=_unit_test_evaluator,
@@ -469,8 +463,11 @@ def test_designer_rejects_llm_model_case_outside_capability_declaration(
 
     register_capability(capability)
     try:
-        with pytest.raises(ValueError, match="模型编号不在能力声明范围"):
-            DesignerAgent(config).design(_unit_test_task(capability, "unit-test-llm-model-case"))
+        output = DesignerAgent(config).design_with_trace(
+            _unit_test_task(capability, "unit-test-llm-model-case")
+        )
+        assert output.model_params.case_id == "UNIT-SHELL"
+        assert "模型编号不在能力声明范围" in (output.designer_llm_trace.error or "")
     finally:
         unregister_capability("unit_test_llm_model_case_contract")
 
@@ -830,8 +827,8 @@ def _unit_shell_llm_payload(case_id: str = "UNIT-SHELL") -> dict[str, Any]:
     }
 
 
-def _llm_only_parser(_request: str) -> ModelParams:
-    raise ValueError("unit capability requires LLM structured parameters")
+def _incomplete_shell_parser(_request: str) -> ModelParams:
+    raise RequestInputError.missing("壳静力分析", ("壳厚", "载荷"))
 
 
 def _unit_test_task(capability: SimulationCapability, raw_request: str) -> TaskItem:

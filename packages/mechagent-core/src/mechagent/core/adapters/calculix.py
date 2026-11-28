@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from itertools import combinations
-from math import isfinite, pi, sqrt
+from math import isclose, isfinite, pi, sqrt
 from pathlib import Path
 from typing import Any, Optional
 
-from mechagent.core.cad import is_multi_solid_cad_metadata
+from mechagent.core.adapters.calculix_forces import attach_static_reactions
+from mechagent.core.cad_mesh import (
+    CAD_INPUT_MESH_SHA256,
+    cad_input_mesh_digest,
+    is_cad_solid_model,
+    prepare_cad_static,
+)
 from mechagent.core.exceptions import SolverError
 from mechagent.core.executor import (
     AbstractJobExecutor,
@@ -19,6 +25,7 @@ from mechagent.core.executor import (
     JobStatus,
     LocalCommandExecutor,
 )
+from mechagent.core.integration_points import GLOBAL_CARTESIAN, POINT_COORDINATES
 from mechagent.core.models import (
     AnalysisType,
     BCType,
@@ -26,21 +33,58 @@ from mechagent.core.models import (
     GeometryType,
     LoadSpec,
     LoadType,
+    MaterialSpec,
     MaterialType,
     ModelParams,
     SimulationCase,
 )
+from mechagent.core.models.geometry import CAD_TETRAHEDRA, STRUCTURED_HEXAHEDRA
 from mechagent.core.paths import safe_file_stem
+from mechagent.core.regions import axial_end_nodes
 from mechagent.core.results import attach_case_result_fields, attach_mapped_result_fields
 from mechagent.core.solver import (
     AbstractSolver,
     SolverConfig,
     SolverResult,
+    compile_case_steps,
     enrich_solver_result,
     solver_result_provenance,
+    validate_linear_static_schedule,
 )
+from mechagent.core.structured_hex import plan_structured_model, structured_hex_inp_lines
+from mechagent.core.tetrahedral import quadratic_tetrahedron_volume
 
+# FRD 累计时间使用定宽十进制字段，指数格式至少保留六位有效数字。
+FRD_TIME_RTOL = 5.1e-6
 _FRD_FLOAT_PATTERN = re.compile(r"[+-]?(?:(?:\d+\.\d*)|(?:\.\d+)|(?:\d+))(?:[Ee][+-]\d{2,3})?")
+_FRD_FIELDS = {
+    "DISP": ("displacement", "node", "mm", 3, ("ux", "uy", "uz")),
+    "STRESS": ("stress", "node", "MPa", 6, ("sxx", "syy", "szz", "sxy", "syz", "sxz")),
+    "TOSTRAIN": ("strain", "node", "", 3, ()),
+    "STRAIN": ("strain", "node", "", 3, ()),
+    "VOLUME": ("volume", "element", "mm^3", 1, ()),
+    "FORC": ("external_force", "node", "N", 3, ("f1", "f2", "f3")),
+    "ENER": ("strain_energy_density", "node", "N/mm^2", 1, ()),
+}
+_FRD_OUTPUT_CARDS = ("*NODE FILE", "U, RF", "*EL FILE", "S, E, EVOL, ENER")
+_ENERGY_PRINT_CARDS = ("*EL PRINT, ELSET=EALL, TOTALS=ONLY", "ELSE")
+_POINT_PRINT_CARDS = ("*EL PRINT, ELSET=EALL, GLOBAL=YES", "S, E, COORD, ENER")
+_DAT_POINT = re.compile(
+    r"^\s*(stresses|strains|global coordinates|internal energy density)"
+    r"\s*\(elem,\s*integ\.pnt\.,(?P<components>[^)]+)\)"
+    r" for set EALL and time\s+(?P<time>\S+)\s*$",
+    re.I,
+)
+_DAT_POINT_FIELDS = {
+    "stresses": ("stress_ip", "MPa", ("sxx", "syy", "szz", "sxy", "sxz", "syz")),
+    "strains": ("strain_ip", "", ("exx", "eyy", "ezz", "exy", "exz", "eyz")),
+    "global coordinates": (POINT_COORDINATES, "mm", ("x", "y", "z")),
+    "internal energy density": ("strain_energy_density_ip", "N/mm^2", ("energy",)),
+}
+_DAT_STEP = re.compile(r"^\s*S\s+T\s+E\s+P\s+(\d+)\s*$")
+_DAT_INCREMENT = re.compile(r"^\s*INCREMENT\s+(\d+)\s*$")
+_DAT_ENERGY = re.compile(r"^\s*total internal energy for set EALL and time\s+(\S+)\s*$", re.I)
+_FRAME_METADATA = {"step_index", "frame_index", "frame_role", "total_time"}
 
 
 class CalculiXAdapter(AbstractSolver):
@@ -114,16 +158,14 @@ class CalculiXAdapter(AbstractSolver):
             msg = "CalculiXAdapter 支持线性静力分析，要求 nlgeom=False。"
             raise SolverError(msg)
         _ensure_supported_material(model_params)
+        if is_cad_solid_model(model_params):
+            return _solid_static_inp(model_params, model_params.mesh_file)
         mesh_file = _mesh_file_from_model(model_params)
         if model_params.geometry.type is GeometryType.BEAM:
             content = _beam_static_inp(model_params, mesh_file)
         elif model_params.geometry.type is GeometryType.PLATE:
             content = _plate_static_inp(model_params, mesh_file)
         elif model_params.geometry.type is GeometryType.SOLID:
-            if is_multi_solid_cad_metadata(model_params.metadata):
-                raise SolverError(
-                    "CAD 多实体模型缺少连接或接触契约，当前求解器只接受单实体 CAD 求解。"
-                )
             content = _solid_static_inp(model_params, mesh_file)
         else:
             msg = f"CalculiXAdapter 不支持 {model_params.geometry.type.value} 几何输入生成。"
@@ -131,7 +173,7 @@ class CalculiXAdapter(AbstractSolver):
         return content
 
     def run_case(self, case: SimulationCase) -> dict[str, Any]:
-        """执行 CalculiX 线性静力多步案例并返回完整节点场。
+        """执行 CalculiX 线性静力多步案例并返回 FRD 场与 DAT 总内能。
 
         每个 `LoadStepSpec` 生成一个 CalculiX `*STEP`，按案例顺序在同一输入文件
         中提交。线性静力步的载荷比例作用于案例载荷；结果字段保存每个输出步的
@@ -139,17 +181,15 @@ class CalculiXAdapter(AbstractSolver):
         """
 
         case.ensure_execution_ready()
-        if not case.load_steps:
-            raise SolverError("案例至少需要一个分析步。")
-        models = [case.to_step_model_params(step.step_id) for step in case.load_steps]
-        if any(step.analysis is not AnalysisType.STATIC or step.nlgeom for step in case.load_steps):
-            raise SolverError("CalculiX 多步执行当前只支持线性静力分析。")
-        contents = [self._input_content(model) for model in models]
-        prefix, _ = contents[0].split("*STEP", 1)
-        sections = ["*STEP" + content.split("*STEP", 1)[1] for content in contents]
+        steps = sorted(case.load_steps, key=lambda step: step.sequence)
+        try:
+            validate_linear_static_schedule(steps, supports_fixed_increments=False)
+        except ValueError as exc:
+            raise SolverError(str(exc)) from exc
+        prefix, sections, mesh_sha256 = compile_case_steps(case, steps, self._input_content)
         sections = [
-            _configure_static_step(section, step.duration, step.increments)
-            for section, step in zip(sections, case.load_steps, strict=True)
+            _configure_static_step(section, step.duration)
+            for section, step in zip(sections, steps, strict=True)
         ]
         case_id = safe_file_stem(case.case_id or case.model.case_id, "RUN_calculix")
         input_file = self.config.work_dir / f"{case_id}.inp"
@@ -157,11 +197,10 @@ class CalculiXAdapter(AbstractSolver):
         result = self.solve(input_file)
         result = enrich_solver_result(result, input_file)
         extracted = self.extract_results(result)
-        extracted = attach_case_result_fields(extracted, case)
+        extracted = attach_case_result_fields(
+            extracted, case, input_mesh_sha256=mesh_sha256, output_schedule_time_rtol=FRD_TIME_RTOL
+        )
         extracted = attach_mapped_result_fields(extracted, case)
-        extracted["load_steps"] = [step.model_dump(mode="json") for step in case.load_steps]
-        extracted["result_fields"] = [field.model_dump(mode="json") for field in case.result_fields]
-        extracted["step_count"] = len(case.load_steps)
         return extracted
 
     def solve(self, input_file: Path) -> SolverResult:
@@ -241,23 +280,36 @@ class CalculiXAdapter(AbstractSolver):
             raise SolverError(result.error_message or "CalculiX 求解失败。")
         frd_file = _first_file_with_suffix(result.output_files, ".frd")
         input_file = _first_file_with_suffix(result.output_files, ".inp")
-        mesh_nodes = _result_node_coordinates(result.output_files)
-        elements = _result_element_connectivity(result.output_files)
-        parsed = _parse_frd(frd_file, mesh_nodes) if frd_file else {}
-        if input_file is not None:
-            _normalize_reaction_field(
-                parsed,
-                _parse_calculix_cload_steps(input_file),
-                mesh_nodes,
-            )
-        element_volumes = _result_element_volumes(result.output_files, mesh_nodes)
+        input_lines = input_file.read_text(encoding="utf-8").splitlines() if input_file else []
+        mesh_nodes = _parse_nodes(input_lines)
+        element_blocks = _parse_element_blocks(input_lines)
+        elements = {label: nodes for _, rows in element_blocks for label, nodes in rows}
+        parsed, native_nodes = _parse_frd(frd_file, mesh_nodes) if frd_file else ({}, {})
+        dat_file = _first_file_with_suffix(result.output_files, ".dat")
+        if dat_file is not None and dat_file.is_file():
+            _attach_dat_fields(parsed, dat_file)
+        cad_mesh_digest = cad_input_mesh_digest(input_file)
+        point_mesh_type = _tetrahedral_mesh_type(input_lines)
+        if cad_mesh_digest is not None or (
+            point_mesh_type is not None
+            and any(POINT_COORDINATES in frame for frame in parsed.get("field_history", []))
+        ):
+            if frd_file is None or point_mesh_type is None or not elements:
+                raise SolverError("CalculiX 结果缺少与 INP 对应的原生四面体 FRD 网格。")
+            try:
+                native_elements, _ = read_frd_tetrahedra(frd_file, point_mesh_type)
+            except (OSError, ValueError) as exc:
+                raise SolverError(str(exc)) from exc
+            if native_elements != elements:
+                raise SolverError("CalculiX FRD 的四面体标签或连接与 INP 不一致。")
+        element_volumes = _element_volumes(input_lines, mesh_nodes, element_blocks)
         if element_volumes:
             volume_field = {
                 "location": "element",
                 "unit": "mm^3",
                 "values": {str(label): value for label, value in element_volumes.items()},
             }
-            parsed.setdefault("fields", {})["volume"] = volume_field
+            parsed.setdefault("fields", {}).setdefault("volume", volume_field)
             history = parsed.get("field_history")
             if isinstance(history, list):
                 for frame in history:
@@ -265,7 +317,18 @@ class CalculiXAdapter(AbstractSolver):
                         # 单元几何体积与分析步无关；为每个结果帧补齐 EVOL，
                         # 使多步字段契约不会只在最终帧看似完整。
                         frame.setdefault("volume", volume_field)
-                parsed["steps"] = _steps_from_history(history)
+        history = parsed.get("field_history")
+        if isinstance(history, list) and history:
+            attach_static_reactions(
+                history,
+                input_lines,
+                mesh_nodes,
+                native_nodes,
+                element_blocks,
+                _first_file_with_suffix(result.output_files, ".12d"),
+            )
+            parsed["fields"] = _frame_fields(history[-1])
+            parsed["steps"] = _steps_from_history(history)
         result_payload = {
             "success": True,
             "output_files": [str(path) for path in result.output_files],
@@ -273,6 +336,8 @@ class CalculiXAdapter(AbstractSolver):
             **parsed,
             **result.summary,
         }
+        if cad_mesh_digest is not None:
+            result_payload["cad_mesh_sha256"] = cad_mesh_digest
         if mesh_nodes:
             result_payload["mesh_nodes"] = {
                 str(node): list(point) for node, point in sorted(mesh_nodes.items())
@@ -282,6 +347,9 @@ class CalculiXAdapter(AbstractSolver):
                 str(label): list(nodes) for label, nodes in sorted(elements.items())
             }
             result_payload["element_centroids"] = _element_centroids(mesh_nodes, elements)
+            result_payload["element_types"] = {
+                str(label): kind for kind, rows in element_blocks for label, _ in rows
+            }
         return result_payload
 
 
@@ -342,12 +410,10 @@ def _beam_static_inp(model_params: ModelParams, mesh_file: Path | None = None) -
         "ROOT, 1, 6, 0.",
         "*STEP",
         "*STATIC",
-        "*CLOAD",
+        "*CLOAD, OP=NEW",
         *load_lines,
-        "*NODE FILE",
-        "U, RF",
-        "*EL FILE",
-        "S, E, EVOL, ENER",
+        *_FRD_OUTPUT_CARDS,
+        *_ENERGY_PRINT_CARDS,
         "*END STEP",
         "",
     ]
@@ -407,102 +473,126 @@ def _plate_static_inp(model_params: ModelParams, mesh_file: Path | None = None) 
             "PINY, 2, 2, 0.",
             "*STEP",
             "*STATIC",
-            "*CLOAD",
+            "*CLOAD, OP=NEW",
         ]
     )
 
     lines.extend(_plate_nodal_load_lines(nodes, elements, pressure_load))
 
-    lines.extend(["*NODE FILE", "U, RF", "*EL FILE", "S, E, EVOL, ENER", "*END STEP", ""])
+    lines.extend([*_FRD_OUTPUT_CARDS, *_ENERGY_PRINT_CARDS, "*END STEP", ""])
     return "\n".join(lines)
 
 
+def _solid_material_cards(
+    material: MaterialSpec, *, element_set: str = "EALL", name: str = "MAT"
+) -> list[str]:
+    return [
+        f"*MATERIAL, NAME={name}",
+        "*ELASTIC",
+        f"{material.E:.12g}, {material.nu:.12g}",
+        f"*SOLID SECTION, ELSET={element_set}, MATERIAL={name}",
+    ]
+
+
 def _solid_static_inp(model_params: ModelParams, mesh_file: Path | None = None) -> str:
-    _ensure_supported_solid_case(model_params)
-    dimensions = model_params.geometry.dimensions
-    length = dimensions["length"]
-    width = dimensions["width"]
-    height = dimensions["height"]
-    elastic_modulus = model_params.material.E
-    poisson_ratio = model_params.material.nu
-    if mesh_file:
-        mesh_lines, nodes, _ = _read_mesh_sections(mesh_file)
-        solid_elements = _parse_solid_elements(mesh_lines)
-        if not solid_elements:
-            msg = f"实体网格文件缺少 C3D8/C3D4 单元: {mesh_file}"
-            raise SolverError(msg)
+    if is_cad_solid_model(model_params):
+        try:
+            boundary = prepare_cad_static(model_params)
+        except (OSError, ValueError) as exc:
+            raise SolverError(str(exc)) from exc
+        mesh_lines = [CAD_INPUT_MESH_SHA256 + boundary.mesh_sha256, *boundary.mesh_lines]
+        material_lines = _solid_material_cards(model_params.material)
+        if boundary.assembly is not None:
+            material_lines = []
+            for index, (part, material) in enumerate(boundary.materials_by_part.items(), start=1):
+                group = f"CAD_PART_{index}"
+                material_lines.extend(
+                    [
+                        f"*ELSET, ELSET={group}",
+                        *_format_id_rows(boundary.assembly.element_ids_by_part[part]),
+                        *_solid_material_cards(
+                            material, element_set=group, name=f"CAD_MAT_{index}"
+                        ),
+                    ]
+                )
+        constraints = [f"{node}, {dof}, {dof}, 0." for node, dof in sorted(boundary.constrained)]
+        load_lines = [
+            f"{node}, {dof}, {force:.12g}"
+            for (node, dof), force in sorted(boundary.nodal_loads.items())
+        ]
+        if not load_lines:
+            # OP=NEW 清除前一分析步的载荷；零幅值步保留一行以满足输入格式。
+            load_lines = [f"{min(boundary.nodes)}, 1, 0."]
     else:
-        mesh_lines, nodes, regular_elements = _regular_solid_mesh(
-            length,
-            width,
-            height,
-            model_params.mesh.seed_size,
-        )
-        solid_elements = [tuple(element) for element in regular_elements]
+        _ensure_supported_solid_case(model_params)
+        material_lines = _solid_material_cards(model_params.material)
+        element_type = model_params.mesh.element_type
+        planned = None
+        if model_params.mesh.has_structured_layout or mesh_file is None:
+            if element_type not in STRUCTURED_HEXAHEDRA:
+                raise SolverError(f"{element_type.value} 实体求解需要已生成的同类型网格。")
+            try:
+                plan = plan_structured_model(model_params)
+            except ValueError as exc:
+                raise SolverError(str(exc)) from exc
+            nodes, regular_elements = plan.build()
+            planned = structured_hex_inp_lines(nodes, regular_elements, element_type=element_type)
+        if mesh_file:
+            mesh_lines, nodes, _ = _read_mesh_sections(mesh_file)
+            blocks = _parse_element_blocks(mesh_lines)
+            # 积分方式是求解输入的一部分，同节点连接不能代替声明的单元类型。
+            if {kind for kind, _ in blocks} != {element_type.value}:
+                raise SolverError(f"实体网格单元类型与案例声明 {element_type.value} 不一致。")
+            if planned is not None and mesh_lines != planned:
+                raise SolverError("输入网格的坐标或连接与案例声明的结构化划分不一致。")
+            solid_elements = [
+                connectivity for _, elements in blocks for _, connectivity in elements
+            ]
+        else:
+            assert planned is not None
+            mesh_lines = planned
+            blocks = _parse_element_blocks(mesh_lines)
+            solid_elements = [
+                connectivity for _, elements in blocks for _, connectivity in elements
+            ]
+            nodes = _parse_nodes(mesh_lines)
+        max_x = max(point[0] for point in nodes.values())
+        root_nodes = axial_end_nodes(nodes, upper=False)
+        if not root_nodes:
+            raise SolverError("实体网格缺少可区分的轴向固定端。")
+        mesh_lines += ["*NSET, NSET=ROOT", *_format_id_rows(root_nodes)]
+        constraints = ["ROOT, 1, 3, 0."]
+        load_lines = _solid_end_face_load_lines(nodes, solid_elements, model_params.loads[0], max_x)
 
-    load = _first_load_spec(model_params, LoadType.PRESSURE)
-    if load is None:
-        load = _first_load_spec(model_params, LoadType.FORCE)
-    if load is None:
-        msg = "实体静力分析缺少 pressure 或 force 端面载荷。"
-        raise SolverError(msg)
-    node_sets = _parse_node_sets(mesh_lines)
-    cad_mesh = model_params.metadata.get("geometry_source") == "cad"
-    if mesh_file and cad_mesh:
-        root_nodes = node_sets.get("ROOT", [])
-        load_region = _mesh_set_name(load.region)
-        load_nodes = node_sets.get(load_region, [])
-        if not root_nodes or not load_nodes:
-            missing_sets = ", ".join(
-                name
-                for name, values in (("ROOT", root_nodes), (load_region, load_nodes))
-                if not values
-            )
-            raise SolverError("CAD 直接网格缺少边界或载荷区域节点集合: " + missing_sets)
-        load_lines = _solid_end_face_load_lines(
-            nodes,
-            solid_elements,
-            load,
-            target_x=None,
-            target_nodes=set(load_nodes),
-        )
-    else:
-        x_values = [point[0] for point in nodes.values()]
-        min_x = min(x_values)
-        max_x = max(x_values)
-        root_nodes = _node_ids_on_axis(nodes, axis=0, target=min_x)
-        load_lines = _solid_end_face_load_lines(
-            nodes, solid_elements, load, target_x=max_x, target_nodes=None
-        )
-
-    root_set_lines = (
-        []
-        if mesh_file and cad_mesh and node_sets.get("ROOT")
-        else ["*NSET, NSET=ROOT", *_format_id_rows(root_nodes)]
-    )
     lines = [
         "*HEADING",
         "MechAgent static solid",
         *mesh_lines,
-        *root_set_lines,
-        "*MATERIAL, NAME=MAT",
-        "*ELASTIC",
-        f"{elastic_modulus:.12g}, {poisson_ratio:.12g}",
-        "*SOLID SECTION, ELSET=EALL, MATERIAL=MAT",
+        *material_lines,
         "*BOUNDARY",
-        "ROOT, 1, 3, 0.",
+        *constraints,
         "*STEP",
         "*STATIC",
-        "*CLOAD",
+        "*CLOAD, OP=NEW",
         *load_lines,
-        "*NODE FILE",
-        "U, RF",
-        "*EL FILE",
-        "S, E, EVOL, ENER",
+        *_FRD_OUTPUT_CARDS,
+        *(_POINT_PRINT_CARDS if _tetrahedral_mesh_type(mesh_lines) else ()),
+        *_ENERGY_PRINT_CARDS,
         "*END STEP",
         "",
     ]
     return "\n".join(lines)
+
+
+def _tetrahedral_mesh_type(lines: Sequence[str]) -> ElementType | None:
+    """只有同族四面体网格使用统一的原生积分点契约。"""
+
+    types = {
+        match[1]
+        for line in lines
+        if (match := re.match(r"^\s*\*ELEMENT,.*\bTYPE\s*=\s*([A-Z0-9]+)", line.upper()))
+    }
+    return next((kind for kind in CAD_TETRAHEDRA if types == {kind.value}), None)
 
 
 def _regular_plate_mesh(
@@ -545,57 +635,6 @@ def _regular_plate_mesh(
     return lines, nodes, elements
 
 
-def _regular_solid_mesh(
-    length: float,
-    width: float,
-    height: float,
-    seed_size: float,
-) -> tuple[
-    list[str],
-    dict[int, tuple[float, float, float]],
-    list[tuple[int, int, int, int, int, int, int, int]],
-]:
-    nx = max(1, int(round(length / seed_size)))
-    ny = max(1, int(round(width / seed_size)))
-    nz = max(1, int(round(height / seed_size)))
-
-    def node_id(i: int, j: int, k: int) -> int:
-        return k * (ny + 1) * (nx + 1) + j * (nx + 1) + i + 1
-
-    nodes: dict[int, tuple[float, float, float]] = {}
-    elements: list[tuple[int, int, int, int, int, int, int, int]] = []
-    lines = ["*NODE"]
-    for k in range(nz + 1):
-        z = height * k / nz
-        for j in range(ny + 1):
-            y = width * j / ny
-            for i in range(nx + 1):
-                node = node_id(i, j, k)
-                point = (length * i / nx, y, z)
-                nodes[node] = point
-                lines.append(f"{node}, {point[0]:.12g}, {point[1]:.12g}, {point[2]:.12g}")
-
-    lines.append("*ELEMENT, TYPE=C3D8R, ELSET=EALL")
-    element_id = 1
-    for k in range(nz):
-        for j in range(ny):
-            for i in range(nx):
-                element_nodes = (
-                    node_id(i, j, k),
-                    node_id(i + 1, j, k),
-                    node_id(i + 1, j + 1, k),
-                    node_id(i, j + 1, k),
-                    node_id(i, j, k + 1),
-                    node_id(i + 1, j, k + 1),
-                    node_id(i + 1, j + 1, k + 1),
-                    node_id(i, j + 1, k + 1),
-                )
-                elements.append(element_nodes)
-                lines.append(f"{element_id}, {', '.join(str(node) for node in element_nodes)}")
-                element_id += 1
-    return lines, nodes, elements
-
-
 def _mesh_file_from_model(model_params: ModelParams) -> Path | None:
     if model_params.mesh_file is None:
         return None
@@ -607,11 +646,14 @@ def _mesh_file_from_model(model_params: ModelParams) -> Path | None:
 
 
 def _ensure_supported_material(model_params: ModelParams) -> None:
+    # CAD 分区的实际材料由 CAD 编译器逐体校验。
+    if model_params.cad_partition is not None and is_cad_solid_model(model_params):
+        return
     if (
         model_params.material.type is not MaterialType.ISOTROPIC
         or model_params.material.composite is not None
     ):
-        msg = "CalculiXAdapter 支持各向同性线弹性材料。"
+        msg = "结构静力输入需要各向同性线弹性材料。"
         raise SolverError(msg)
 
 
@@ -675,8 +717,8 @@ def _ensure_supported_solid_case(model_params: ModelParams) -> None:
         ("length", "width", "height"),
         "CalculiX 实体静力路径",
     )
-    if model_params.mesh.element_type not in {ElementType.C3D8R, ElementType.C3D4}:
-        msg = "CalculiX 实体静力路径支持 C3D8R 或 C3D4 单元。"
+    if model_params.mesh.element_type not in STRUCTURED_HEXAHEDRA | {ElementType.C3D4}:
+        msg = "实体静力路径支持规则 C3D8/C3D8R 或已生成的 C3D4 网格。"
         raise SolverError(msg)
     if not _has_bc(
         model_params,
@@ -782,7 +824,9 @@ def _parse_nodes(lines: list[str]) -> dict[int, tuple[float, float, float]]:
     for raw in lines:
         line = raw.strip()
         upper = line.upper()
-        if upper.startswith("*NODE"):
+        if line.startswith("**"):
+            continue
+        if upper.split(",", 1)[0].strip() == "*NODE":
             active = True
             continue
         if active and line.startswith("*"):
@@ -818,93 +862,6 @@ def _parse_shell_elements(lines: list[str]) -> list[tuple[int, ...]]:
         if expected_nodes and len(parts) >= expected_nodes + 1:
             elements.append(tuple(int(part) for part in parts[1 : expected_nodes + 1]))
     return elements
-
-
-def _parse_hex_elements(lines: list[str]) -> list[tuple[int, int, int, int, int, int, int, int]]:
-    elements: list[tuple[int, int, int, int, int, int, int, int]] = []
-    active = False
-    for raw in lines:
-        line = raw.strip()
-        upper = line.upper()
-        if upper.startswith("*ELEMENT"):
-            active = "C3D8" in upper
-            continue
-        if active and line.startswith("*"):
-            active = False
-            continue
-        if not active or not line:
-            continue
-        parts = [part.strip() for part in line.split(",")]
-        if len(parts) >= 9:
-            elements.append(
-                (
-                    int(parts[1]),
-                    int(parts[2]),
-                    int(parts[3]),
-                    int(parts[4]),
-                    int(parts[5]),
-                    int(parts[6]),
-                    int(parts[7]),
-                    int(parts[8]),
-                )
-            )
-    return elements
-
-
-def _parse_solid_elements(lines: list[str]) -> list[tuple[int, ...]]:
-    elements: list[tuple[int, ...]] = []
-    active = False
-    expected_nodes = 0
-    for raw in lines:
-        line = raw.strip()
-        upper = line.upper()
-        if upper.startswith("*ELEMENT"):
-            active = "C3D8" in upper or "C3D4" in upper
-            expected_nodes = 8 if "C3D8" in upper else 4 if "C3D4" in upper else 0
-            continue
-        if active and line.startswith("*"):
-            active = False
-            expected_nodes = 0
-            continue
-        if not active or not line:
-            continue
-        parts = [part.strip() for part in line.split(",")]
-        if expected_nodes and len(parts) >= expected_nodes + 1:
-            elements.append(tuple(int(part) for part in parts[1 : expected_nodes + 1]))
-    return elements
-
-
-def _parse_node_sets(lines: list[str]) -> dict[str, list[int]]:
-    result: dict[str, list[int]] = {}
-    active_name: str | None = None
-    generate = False
-    for raw in lines:
-        line = raw.strip()
-        upper = line.upper()
-        if upper.startswith("*NSET"):
-            match = re.search(r"NSET\s*=\s*([^,\s]+)", upper)
-            active_name = match.group(1) if match else None
-            generate = "GENERATE" in upper
-            if active_name:
-                result.setdefault(active_name, [])
-            continue
-        if line.startswith("*"):
-            active_name = None
-            generate = False
-            continue
-        if not active_name or not line:
-            continue
-        values = [int(part.strip()) for part in line.split(",") if part.strip()]
-        if generate and len(values) >= 2:
-            step = values[2] if len(values) > 2 else 1
-            result[active_name].extend(range(values[0], values[1] + 1, step))
-        else:
-            result[active_name].extend(values)
-    return {name: sorted(set(values)) for name, values in result.items()}
-
-
-def _mesh_set_name(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_]", "_", _region_key(value)).upper()
 
 
 def _node_ids_on_axis(
@@ -955,8 +912,7 @@ def _solid_end_face_load_lines(
     nodes: dict[int, tuple[float, float, float]],
     elements: Sequence[Sequence[int]],
     load: LoadSpec,
-    target_x: float | None,
-    target_nodes: set[int] | None,
+    target_x: float,
 ) -> list[str]:
     dof, sign = _load_dof_and_sign(load)
     face_loads = dict.fromkeys(nodes, 0.0)
@@ -972,11 +928,8 @@ def _solid_end_face_load_lines(
         else:
             continue
         for end_face in faces:
-            on_target = (
-                all(node_id in target_nodes for node_id in end_face)
-                if target_nodes is not None
-                else target_x is not None
-                and all(_is_close(nodes[node_id][0], target_x, target_x) for node_id in end_face)
+            on_target = all(
+                _is_close(nodes[node_id][0], target_x, target_x) for node_id in end_face
             )
             if not on_target:
                 continue
@@ -1101,11 +1054,11 @@ def _first_load_spec(params: ModelParams, load_type: LoadType) -> LoadSpec | Non
     return None
 
 
-def _configure_static_step(section: str, duration: float, increments: int) -> str:
-    """把分析步的时间和增量写入 CalculiX `*STATIC` 数据行。"""
+def _configure_static_step(section: str, duration: float) -> str:
+    """写入线弹性静力步的时长；CalculiX 返回一个结束解帧。"""
 
-    increment = duration / increments
-    replacement = f"*STATIC\n{increment:.12g}, {duration:.12g}, {increment:.12g}, {duration:.12g}\n"
+    time = f"{duration:.12g}"
+    replacement = f"*STATIC\n{time}, {time}, {time}, {time}\n"
     if "*STATIC\n" not in section:
         raise SolverError("生成的 CalculiX 分析步缺少 *STATIC。")
     return section.replace("*STATIC\n", replacement, 1)
@@ -1123,55 +1076,6 @@ def _first_file_with_suffix(paths: list[Path], suffix: str) -> Path | None:
         if path.suffix.lower() == suffix:
             return path
     return None
-
-
-def _result_node_coordinates(paths: list[Path]) -> dict[int, tuple[float, float, float]]:
-    input_file = _first_file_with_suffix(paths, ".inp")
-    if input_file is None:
-        return {}
-    try:
-        return _parse_nodes(input_file.read_text(encoding="utf-8").splitlines())
-    except (OSError, ValueError):
-        return {}
-
-
-def _result_element_connectivity(paths: list[Path]) -> dict[int, tuple[int, ...]]:
-    input_file = _first_file_with_suffix(paths, ".inp")
-    if input_file is None:
-        return {}
-    try:
-        return _parse_element_rows(input_file.read_text(encoding="utf-8").splitlines())
-    except (OSError, ValueError):
-        return {}
-
-
-def _parse_element_rows(lines: list[str]) -> dict[int, tuple[int, ...]]:
-    elements: dict[int, tuple[int, ...]] = {}
-    active = False
-    expected_nodes = 0
-    for raw in lines:
-        line = raw.strip()
-        upper = line.upper()
-        if upper.startswith("*ELEMENT"):
-            active = True
-            expected_nodes = _element_node_count(upper)
-            continue
-        if active and line.startswith("*"):
-            active = False
-            expected_nodes = 0
-            continue
-        if not active or not line or not expected_nodes:
-            continue
-        parts = [part.strip() for part in line.split(",")]
-        if len(parts) < expected_nodes + 1:
-            continue
-        try:
-            element_id = int(parts[0])
-            connectivity = tuple(int(part) for part in parts[1 : expected_nodes + 1])
-        except ValueError:
-            continue
-        elements[element_id] = connectivity
-    return elements
 
 
 def _element_node_count(header: str) -> int:
@@ -1212,8 +1116,10 @@ def _element_centroids(
     return centroids
 
 
-def _result_element_volumes(
-    paths: list[Path], nodes: dict[int, tuple[float, float, float]]
+def _element_volumes(
+    lines: list[str],
+    nodes: dict[int, tuple[float, float, float]],
+    element_blocks: list[tuple[str, list[tuple[int, tuple[int, ...]]]]],
 ) -> dict[int, float]:
     """从输入网格重建单元体积，作为缺少 FRD EVOL 时的确定性字段。
 
@@ -1223,14 +1129,6 @@ def _result_element_volumes(
     声称完整的场量。
     """
 
-    input_file = _first_file_with_suffix(paths, ".inp")
-    if input_file is None or not nodes:
-        return {}
-    try:
-        lines = input_file.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return {}
-    element_blocks = _parse_element_blocks(lines)
     beam_area, shell_thickness = _parse_section_properties(lines)
     volumes: dict[int, float] = {}
     for element_type, rows in element_blocks:
@@ -1240,7 +1138,12 @@ def _result_element_volumes(
             except KeyError:
                 continue
             volume: float | None = None
-            if element_type.startswith("C3D"):
+            if element_type == ElementType.C3D10.value:
+                try:
+                    volume = quadratic_tetrahedron_volume(points)
+                except ValueError as exc:
+                    raise SolverError(f"INP 单元 {element_id} 的二次体积无效：{exc}") from exc
+            elif element_type.startswith("C3D"):
                 corners = _solid_corner_points(element_type, points)
                 if len(corners) == 4:
                     volume = _tetra_volume(corners)
@@ -1410,487 +1313,332 @@ def _hexa_volume(points: list[tuple[float, float, float]]) -> float:
 def _parse_frd(
     path: Path,
     node_coordinates: dict[int, tuple[float, float, float]] | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[int, tuple[float, float, float]]]:
+    """按 FRD 的分析步和增量组装场，并单独保留原生节点坐标。"""
+
     lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    frd_coordinates = _parse_frd_coordinates(lines)
-    if frd_coordinates:
-        node_coordinates = frd_coordinates
-    displacement_frames: list[dict[int, tuple[float, float, float]]] = []
-    displacement_steps: list[int] = []
-    stress_frames: list[dict[int, tuple[float, float, float, float, float, float]]] = []
-    stress_steps: list[int] = []
-    strain_frames: list[dict[int, tuple[float, ...]]] = []
-    strain_steps: list[int] = []
-    volume_frames: list[dict[int, float]] = []
-    volume_steps: list[int] = []
-    reaction_frames: list[dict[int, tuple[float, float, float]]] = []
-    reaction_steps: list[int] = []
-    energy_frames: list[dict[int, float]] = []
-    energy_steps: list[int] = []
-    displacements: dict[int, tuple[float, float, float]] = {}
-    stresses: dict[int, tuple[float, float, float, float, float, float]] = {}
-    strains: dict[int, tuple[float, ...]] = {}
-    volumes: dict[int, float] = {}
-    reactions: dict[int, tuple[float, float, float]] = {}
-    energies: dict[int, float] = {}
-    mode: str | None = None
-    current_step_number = 1
-
-    def flush() -> None:
-        nonlocal displacements, stresses, strains, volumes, reactions, energies
-        if displacements:
-            displacement_frames.append(displacements)
-            displacement_steps.append(current_step_number)
-            displacements = {}
-        if stresses:
-            stress_frames.append(stresses)
-            stress_steps.append(current_step_number)
-            stresses = {}
-        if strains:
-            strain_frames.append(strains)
-            strain_steps.append(current_step_number)
-            strains = {}
-        if volumes:
-            volume_frames.append(volumes)
-            volume_steps.append(current_step_number)
-            volumes = {}
-        if reactions:
-            reaction_frames.append(reactions)
-            reaction_steps.append(current_step_number)
-            reactions = {}
-        if energies:
-            energy_frames.append(energies)
-            energy_steps.append(current_step_number)
-            energies = {}
-
-    for line in lines:
-        if line.strip().startswith("1PSTEP"):
-            flush()
-            current_step_number = _parse_frd_step_number(line, current_step_number)
-            mode = None
-            continue
-        if line.startswith(" -4  DISP"):
-            flush()
-            mode = "disp"
-            continue
-        if line.startswith(" -4  STRESS"):
-            flush()
-            mode = "stress"
-            continue
-        if line.startswith(" -4  STRAIN") or line.startswith(" -4  TOSTRAIN"):
-            flush()
-            mode = "strain"
-            continue
-        if line.startswith(" -4  VOLUME"):
-            flush()
-            mode = "volume"
-            continue
-        if line.startswith(" -4  FORC"):
-            flush()
-            mode = "reaction"
-            continue
-        if line.startswith(" -4  ENER"):
-            flush()
-            mode = "energy"
-            continue
-        if line.startswith(" -3"):
-            mode = None
-            continue
-        if not line.startswith(" -1") or mode is None:
-            continue
-        parsed = _parse_frd_data_line(line[3:])
-        if parsed is None:
-            continue
-        node, values = parsed
-        if mode == "disp" and len(values) >= 4:
-            displacements[node] = (values[1], values[2], values[3])
-        if mode == "stress" and len(values) >= 7:
-            stresses[node] = (
-                values[1],
-                values[2],
-                values[3],
-                values[4],
-                values[5],
-                values[6],
-            )
-        if mode == "strain" and len(values) >= 4:
-            strains[node] = tuple(values[1:])
-        if mode == "volume" and len(values) >= 2:
-            volumes[node] = values[1]
-        if mode == "reaction" and len(values) >= 4:
-            reactions[node] = (values[1], values[2], values[3])
-        if mode == "energy" and len(values) >= 2:
-            energies[node] = values[1]
-    flush()
-    if displacement_frames:
-        displacements = displacement_frames[-1]
-    if stress_frames:
-        stresses = stress_frames[-1]
-    if strain_frames:
-        strains = strain_frames[-1]
-    if volume_frames:
-        volumes = volume_frames[-1]
-    if reaction_frames:
-        reactions = reaction_frames[-1]
-    if energy_frames:
-        energies = energy_frames[-1]
-    result: dict[str, Any] = {}
-    if displacements:
-        max_u1 = max((abs(value[0]) for value in displacements.values()), default=0.0)
-        max_u2 = max((abs(value[1]) for value in displacements.values()), default=0.0)
-        max_u3 = max((abs(value[2]) for value in displacements.values()), default=0.0)
-        result["max_abs_u1_mm"] = max_u1
-        result["max_abs_u2_mm"] = max_u2
-        result["max_abs_u3_mm"] = max_u3
-        result["max_displacement_mm"] = max(max_u1, max_u2, max_u3)
-        result["displacement_node_count"] = len(displacements)
-        if node_coordinates:
-            tip_deflection = _max_abs_component_on_axis(
-                displacements,
-                node_coordinates,
-                component=1,
-                axis=0,
-                target=max(point[0] for point in node_coordinates.values()),
-            )
-            center_deflection = _abs_component_near_bbox_center(
-                displacements,
-                node_coordinates,
-                component=2,
-            )
-            axial_displacement = _max_abs_component_on_axis(
-                displacements,
-                node_coordinates,
-                component=0,
-                axis=0,
-                target=max(point[0] for point in node_coordinates.values()),
-            )
-            result["tip_deflection_mm"] = tip_deflection if tip_deflection is not None else max_u2
-            result["center_deflection_mm"] = (
-                center_deflection if center_deflection is not None else max_u3
-            )
-            result["axial_displacement_mm"] = (
-                axial_displacement if axial_displacement is not None else max_u1
-            )
-        else:
-            result["tip_deflection_mm"] = max_u2
-            result["center_deflection_mm"] = max_u3
-            result["axial_displacement_mm"] = max_u1
-        result.setdefault("fields", {})["displacement"] = {
-            "location": "node",
-            "unit": "mm",
-            "components": ["ux", "uy", "uz"],
-            "values": {str(node): list(values) for node, values in displacements.items()},
-        }
-    if stresses:
-        max_sxx = max((abs(value[0]) for value in stresses.values()), default=0.0)
-        result["max_stress_mpa"] = max_sxx
-        result["stress_node_count"] = len(stresses)
-        result.setdefault("fields", {})["stress"] = {
-            "location": "node",
-            "unit": "MPa",
-            "components": ["sxx", "syy", "szz", "sxy", "syz", "sxz"],
-            "values": {str(node): list(values) for node, values in stresses.items()},
-        }
-    if strains:
-        result.setdefault("fields", {})["strain"] = {
-            "location": "node",
-            "unit": "",
-            "values": {str(node): list(values) for node, values in strains.items()},
-        }
-    if volumes:
-        result.setdefault("fields", {})["volume"] = {
-            "location": "element",
-            "unit": "mm^3",
-            "values": {str(node): value for node, value in volumes.items()},
-        }
-    if reactions:
-        result.setdefault("fields", {})["reaction_force"] = {
-            "location": "node",
-            "unit": "N",
-            "components": ["rf1", "rf2", "rf3"],
-            "values": {str(node): list(values) for node, values in reactions.items()},
-        }
-    if energies:
-        result.setdefault("fields", {})["energy"] = {
-            "location": "element",
-            "unit": "N*mm",
-            "components": ["energy"],
-            "values": {str(node): value for node, value in energies.items()},
-        }
-        result.setdefault("fields", {})["strain_energy_density"] = {
-            "location": "element",
-            "unit": "N/mm^2",
-            "components": ["strain_energy_density"],
-            "values": {str(node): value for node, value in energies.items()},
-        }
+    native_nodes = _parse_frd_coordinates(lines)
+    node_coordinates = native_nodes or node_coordinates
+    result, frames = _read_frd_frames(lines)
     if node_coordinates:
         result["nodes"] = {
             str(node): list(point) for node, point in sorted(node_coordinates.items())
         }
-    history = _merge_frd_history(
-        displacement_frames,
-        displacement_steps,
-        stress_frames,
-        stress_steps,
-        strain_frames,
-        strain_steps,
-        volume_frames,
-        volume_steps,
-        reaction_frames,
-        reaction_steps,
-        energy_frames,
-        energy_steps,
-    )
-    if history:
-        result["field_history"] = history
-        result["steps"] = _steps_from_history(history)
-    return result
+    if not frames:
+        return result, native_nodes
+    history = [frames[key] for key in sorted(frames)]
+    # 汇总字段只读取最终帧，不能以较早帧的场量填补最终帧的缺失字段。
+    final_fields = _frame_fields(history[-1])
+    result["fields"] = final_fields
+    result["field_history"] = history
+    _add_frd_metrics(result, final_fields, node_coordinates)
+    return result, native_nodes
 
 
-def _parse_calculix_cload_steps(
-    path: Path,
-) -> list[dict[str, tuple[float, float, float]]]:
-    """读取输入文件每个分析步中的节点集中力。
-
-    CalculiX 的 `FORC` 结果同时包含节点外载荷和支撑反力。适配器生成的
-    静力输入把面压力、线载荷和端面载荷离散为 `*CLOAD`，因此可以从同一
-    输入文件恢复外载荷节点分配并在统一结果中分离支撑反力。集合名称、
-    非数值节点标签和超出前三个平移自由度的载荷不参与该转换。
-    """
+def read_frd_final_nodal_fields(path: Path) -> dict[str, Any]:
+    """流式读取最终解帧的节点位移和应力；未输出的场不从前序帧补齐。"""
 
     try:
-        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except OSError:
-        return []
-    steps: list[dict[str, tuple[float, float, float]]] = []
-    current: dict[str, list[float]] | None = None
-    active = False
-    for raw_line in lines:
-        stripped = raw_line.strip()
-        keyword = stripped.upper()
-        if keyword.startswith("*STEP"):
-            if current is not None:
-                steps.append(_freeze_load_vectors(current))
-            current = {}
-            active = False
-            continue
-        if keyword.startswith("*END STEP"):
-            if current is not None:
-                steps.append(_freeze_load_vectors(current))
-                current = None
-            active = False
-            continue
-        if keyword.startswith("*CLOAD"):
-            if current is None:
-                current = {}
-            active = True
-            continue
-        if stripped.startswith("*"):
-            active = False
-            continue
-        if not active:
-            continue
-        parts = [part.strip() for part in stripped.split(",")]
-        if len(parts) < 3:
-            continue
-        try:
-            node = str(int(parts[0]))
-            dof = int(parts[1])
-            value = float(parts[2])
-        except (ValueError, TypeError):
-            continue
-        if dof not in (1, 2, 3):
-            continue
-        if current is None:
-            continue
-        vector = current.setdefault(node, [0.0, 0.0, 0.0])
-        vector[dof - 1] += value
-    if current is not None:
-        steps.append(_freeze_load_vectors(current))
-    return steps
+        with path.open(encoding="utf-8", errors="ignore") as stream:
+            _, frames = _read_frd_frames(stream, final_nodal_only=True)
+    except OSError as exc:
+        raise SolverError("CalculiX FRD 无法读取。") from exc
+    return _frame_fields(frames[max(frames)]) if frames else {}
 
 
-def _freeze_load_vectors(
-    values: dict[str, list[float]],
-) -> dict[str, tuple[float, float, float]]:
-    return {node: (vector[0], vector[1], vector[2]) for node, vector in values.items()}
+def _read_frd_frames(
+    lines: Iterable[str], *, final_nodal_only: bool = False
+) -> tuple[dict[str, Any], dict[tuple[int, int], dict[str, Any]]]:
+    """用同一 FRD 契约读取求解历史或最终节点场。"""
+
+    frames: dict[tuple[int, int], dict[str, Any]] = {}
+    step_index, increment = 1, 1
+    latest_key = (1, 1)
+    total_time: float | None = None
+    field: dict[str, Any] | None = None
+    min_components = 0
+    result: dict[str, Any] = {}
+    for line in lines:
+        header = line.lstrip()
+        if header.startswith("1UVERSION"):
+            version = re.fullmatch(r"1UVERSION\s+Version\s+([0-9]+(?:\.[0-9]+)+)\s*", header)
+            if version is not None:
+                result["solver_version"] = version[1]
+        elif header.startswith("1PSTEP"):
+            parts = header.split()
+            if len(parts) != 4 or not all(
+                part.isascii() and part.isdecimal() for part in parts[1:]
+            ):
+                raise SolverError("CalculiX FRD 分析步或增量标识无效。")
+            increment, step_index = int(parts[2]), int(parts[3])
+            if step_index < 1 or increment < 1:
+                raise SolverError("CalculiX FRD 分析步和增量必须为正整数。")
+            if final_nodal_only and (step_index, increment) > latest_key:
+                latest_key = (step_index, increment)
+                frames.clear()
+            total_time, field = None, None
+        elif header.startswith("100CL"):
+            # 100CL 的累计时间位于第 13 至 24 列，下一列开始为节点数。
+            try:
+                total_time = float(line[12:24])
+            except ValueError as exc:
+                raise SolverError("CalculiX FRD 累计时间无效。") from exc
+            if not isfinite(total_time) or total_time < 0.0:
+                raise SolverError("CalculiX FRD 累计时间必须是非负有限数。")
+        elif line.startswith(" -4 "):
+            parts = line.split()
+            descriptor = _FRD_FIELDS.get(parts[1]) if len(parts) > 1 else None
+            field = None
+            if descriptor is None:
+                continue
+            name, location, unit, min_components, components = descriptor
+            if final_nodal_only and (
+                (step_index, increment) != latest_key or name not in {"displacement", "stress"}
+            ):
+                continue
+            frame = frames.setdefault(
+                (step_index, increment),
+                {"step_index": step_index, "frame_index": increment, "frame_role": "solution"},
+            )
+            frame_name = f"分析步 {step_index} 增量 {increment}"
+            if total_time is not None and frame.setdefault("total_time", total_time) != total_time:
+                raise SolverError(f"CalculiX FRD {frame_name} 的时间不一致。")
+            if name in frame:
+                raise SolverError(f"CalculiX FRD {frame_name} 的场 {name} 重复。")
+            field = {"location": location, "unit": unit, "values": {}}
+            if components:
+                field["components"] = list(components)
+            if name == "external_force":
+                field["source"] = "FORC"
+            frame[name] = field
+        elif line.startswith(" -3"):
+            field = None
+        elif field is not None and line.startswith(" -1"):
+            parsed = _parse_frd_data_line(line[3:])
+            if parsed is None or len(parsed[1]) <= min_components:
+                raise SolverError("CalculiX FRD 场值格式无效。")
+            label, values = parsed
+            data = values[1:] if name == "strain" else values[1 : min_components + 1]
+            if not all(isfinite(value) for value in data) or str(label) in field["values"]:
+                raise SolverError(f"CalculiX FRD 场值标签 {label} 重复或数值无效。")
+            field["values"][str(label)] = data[0] if min_components == 1 else data
+
+    return result, frames
 
 
-def _normalize_reaction_field(
+def _add_frd_metrics(
     result: dict[str, Any],
-    applied_load_steps: list[dict[str, tuple[float, float, float]]],
-    input_nodes: dict[int, tuple[float, float, float]],
+    fields: dict[str, Any],
+    node_coordinates: dict[int, tuple[float, float, float]] | None,
 ) -> None:
-    """将 CalculiX `FORC` 字段转换为纯支撑反力。
+    """从最终帧的节点向量计算工程标量。"""
 
-    `applied_load_steps` 为空时不改变结果，保留对外部输入文件和无 `*CLOAD`
-    测试结果的兼容性。
-    """
-
-    if not applied_load_steps:
-        return
-
-    result_nodes: dict[str, tuple[float, float, float]] = {}
-    raw_nodes = result.get("nodes")
-    if isinstance(raw_nodes, dict):
-        for label, point in raw_nodes.items():
-            if not isinstance(point, (list, tuple)) or len(point) < 3:
-                continue
-            try:
-                coordinates = (float(point[0]), float(point[1]), float(point[2]))
-            except (TypeError, ValueError):
-                continue
-            if all(isfinite(item) for item in coordinates):
-                result_nodes[str(label)] = coordinates
-    mapped_load_steps = [
-        _map_calculix_loads_to_result_nodes(loads, input_nodes, result_nodes)
-        for loads in applied_load_steps
-    ]
-    if not any(mapped_load_steps):
-        return
-
-    def normalize(
-        field: Any,
-        mapped_loads: dict[str, tuple[float, float, float]],
-    ) -> None:
-        if not isinstance(field, dict):
-            return
-        values = field.get("values")
-        if not isinstance(values, dict):
-            return
-        for label, load in mapped_loads.items():
-            value = values.get(label)
-            if not isinstance(value, (list, tuple)) or len(value) < 3:
-                continue
-            try:
-                values[label] = [
-                    float(value[0]) - load[0],
-                    float(value[1]) - load[1],
-                    float(value[2]) - load[2],
-                    *value[3:],
-                ]
-            except (TypeError, ValueError):
-                continue
-        field["source"] = "FORC - generated CLOAD"
-
-    fields = result.get("fields")
-    if isinstance(fields, dict):
-        normalize(fields.get("reaction_force"), mapped_load_steps[-1])
-    history = result.get("field_history")
-    if isinstance(history, list):
-        for frame in history:
-            if isinstance(frame, dict):
-                step_index = frame.get("step_index")
-                mapped_loads = mapped_load_steps[-1]
-                if isinstance(step_index, int) and 1 <= step_index <= len(mapped_load_steps):
-                    mapped_loads = mapped_load_steps[step_index - 1]
-                normalize(frame.get("reaction_force"), mapped_loads)
-        result["steps"] = _steps_from_history(history)
+    displacements = {
+        int(label): (values[0], values[1], values[2])
+        for label, values in fields.get("displacement", {}).get("values", {}).items()
+    }
+    if displacements:
+        max_u1, max_u2, max_u3 = (
+            max(abs(value[index]) for value in displacements.values()) for index in range(3)
+        )
+        result.update(
+            max_abs_u1_mm=max_u1,
+            max_abs_u2_mm=max_u2,
+            max_abs_u3_mm=max_u3,
+            max_displacement_mm=max(max_u1, max_u2, max_u3),
+            displacement_node_count=len(displacements),
+        )
+        tip_deflection = center_deflection = axial_displacement = None
+        if node_coordinates:
+            end = max(point[0] for point in node_coordinates.values())
+            tip_deflection = _max_abs_component_on_axis(
+                displacements, node_coordinates, component=1, axis=0, target=end
+            )
+            center_deflection = _abs_component_near_bbox_center(
+                displacements, node_coordinates, component=2
+            )
+            axial_displacement = _max_abs_component_on_axis(
+                displacements, node_coordinates, component=0, axis=0, target=end
+            )
+        result.update(
+            tip_deflection_mm=tip_deflection if tip_deflection is not None else max_u2,
+            center_deflection_mm=center_deflection if center_deflection is not None else max_u3,
+            axial_displacement_mm=axial_displacement if axial_displacement is not None else max_u1,
+        )
+    stresses = fields.get("stress", {}).get("values", {})
+    if stresses:
+        result["max_stress_mpa"] = max(abs(value[0]) for value in stresses.values())
+        result["stress_node_count"] = len(stresses)
 
 
-def _map_calculix_loads_to_result_nodes(
-    applied_loads: dict[str, tuple[float, float, float]],
-    input_nodes: dict[int, tuple[float, float, float]],
-    result_nodes: dict[str, tuple[float, float, float]],
-) -> dict[str, tuple[float, float, float]]:
-    """按坐标把输入节点载荷映射到 FRD 节点。
+def _dat_number(text: str) -> float:
+    value = float(text.upper().replace("D", "E"))
+    if not isfinite(value):
+        raise ValueError("非有限数")
+    return value
 
-    壳单元的 FRD 节点位于中面两侧，节点编号与输入节点不同；同一中面
-    节点的载荷平均分配到两个 FRD 节点。实体节点优先使用三维坐标精确
-    匹配；梁单元按主轴位置分组，避免截面展开节点与输入中心线节点的
-    编号和坐标差异导致载荷丢失。
-    """
 
-    if not input_nodes or not result_nodes:
-        return {label: value for label, value in applied_loads.items() if label in result_nodes}
-    coordinates = list(result_nodes.values())
-    span = max(
-        max(point[index] for point in coordinates) - min(point[index] for point in coordinates)
-        for index in range(3)
-    )
-    tolerance = max(1.0e-8, span * 1.0e-8)
-    input_spans = [
-        max(point[index] for point in input_nodes.values())
-        - min(point[index] for point in input_nodes.values())
-        for index in range(3)
-    ]
-    varying_axes = [index for index, axis_span in enumerate(input_spans) if axis_span > tolerance]
-    beam_axis = varying_axes[0] if len(varying_axes) == 1 else None
-    mapped: dict[str, list[float]] = {}
-    for input_label, load in applied_loads.items():
-        try:
-            point = input_nodes[int(input_label)]
-        except (KeyError, ValueError):
-            if input_label in result_nodes:
-                labels = [input_label]
-            else:
-                continue
-        else:
-            labels = [
-                label
-                for label, candidate in result_nodes.items()
-                if all(abs(candidate[index] - point[index]) <= tolerance for index in range(3))
-            ]
-            if not labels:
-                labels = [
-                    label
-                    for label, candidate in result_nodes.items()
-                    if abs(candidate[0] - point[0]) <= tolerance
-                    and abs(candidate[1] - point[1]) <= tolerance
-                ]
-            if not labels and beam_axis is not None:
-                labels = [
-                    label
-                    for label, candidate in result_nodes.items()
-                    if abs(candidate[beam_axis] - point[beam_axis]) <= tolerance
-                ]
-        if not labels:
+def _dat_point_values(rows: Iterator[str], width: int) -> dict[str, float | list[float]]:
+    values: dict[str, float | list[float]] = {}
+    for row in rows:
+        parts = row.split()
+        if not parts and not values:
             continue
-        portion = [component / len(labels) for component in load]
-        for label in labels:
-            target = mapped.setdefault(label, [0.0, 0.0, 0.0])
-            for index in range(3):
-                target[index] += portion[index]
-    return {label: (value[0], value[1], value[2]) for label, value in mapped.items()}
+        if not parts:
+            break
+        if len(parts) != width + 2:
+            raise ValueError("积分点记录的分量数量不符")
+        element, point = map(int, parts[:2])
+        key = f"{element}@ip{point}"
+        if element < 1 or point < 1 or key in values:
+            raise ValueError(f"积分点标签无效或重复：{key}")
+        items = [_dat_number(part) for part in parts[2:]]
+        values[key] = items[0] if width == 1 else items
+    if not values:
+        raise ValueError("积分点块没有数值")
+    return values
+
+
+def _dat_fields(path: Path) -> dict[tuple[int, int], dict[str, tuple[float, dict[str, Any]]]]:
+    """按 DAT 分析步、增量与累计时间读取 EALL 总内能和原生积分点记录。"""
+
+    step = increment = 0
+    fields: dict[tuple[int, int], dict[str, tuple[float, dict[str, Any]]]] = {}
+    with path.open(encoding="utf-8", errors="ignore") as rows:
+        for row in rows:
+            if step_match := _DAT_STEP.fullmatch(row):
+                step, increment = int(step_match[1]), 0
+                continue
+            if increment_match := _DAT_INCREMENT.fullmatch(row):
+                increment = int(increment_match[1])
+                continue
+            energy = _DAT_ENERGY.fullmatch(row)
+            points = _DAT_POINT.fullmatch(row)
+            if not energy and not points:
+                continue
+            key = (step, increment)
+            frame = fields.setdefault(key, {})
+            try:
+                if energy:
+                    name = "energy"
+                    time = _dat_number(energy[1])
+                    actual = next((item.strip() for item in rows if item.strip()), "")
+                    payload: dict[str, Any] = {
+                        "location": "global",
+                        "unit": "N*mm",
+                        "source": "DAT ELSE EALL TOTALS=ONLY",
+                        "values": {"internal_energy": _dat_number(actual)},
+                    }
+                else:
+                    assert points is not None
+                    name, unit, expected = _DAT_POINT_FIELDS[points[1].lower()]
+                    components = tuple(
+                        part.strip().lower() for part in points["components"].split(",")
+                    )
+                    if components != expected:
+                        raise ValueError(f"{name} 的分量顺序无效：{components}")
+                    time = _dat_number(points["time"])
+                    payload = {
+                        "location": "integration_point",
+                        "unit": unit,
+                        "basis": GLOBAL_CARTESIAN,
+                        "source": f"DAT {points[1].lower()} EALL",
+                        "values": _dat_point_values(rows, len(components)),
+                        **({"components": list(components)} if len(components) > 1 else {}),
+                        **({"shear_convention": "tensor"} if name == "strain_ip" else {}),
+                    }
+                if min(key) < 1 or time < 0.0 or name in frame:
+                    raise ValueError(f"{name} 的帧标识无效或重复")
+            except ValueError as exc:
+                raise SolverError(f"CalculiX DAT 分析步 {step} 增量 {increment}：{exc}。") from exc
+            frame[name] = (time, payload)
+    return fields
+
+
+def _attach_dat_fields(parsed: dict[str, Any], path: Path) -> None:
+    history = parsed.get("field_history")
+    if not isinstance(history, list) or not history:
+        return
+    fields = _dat_fields(path)
+    for frame in history:
+        key = (frame["step_index"], frame["frame_index"])
+        frd_time = frame.get("total_time")
+        for name, (time, field) in fields.pop(key, {}).items():
+            if (frd_time is None and name != "energy") or (
+                frd_time is not None
+                and not isclose(time, frd_time, rel_tol=1.0e-6, abs_tol=1.0e-12)
+            ):
+                raise SolverError(
+                    f"CalculiX FRD 和 DAT 分析步 {key[0]} 增量 {key[1]} 的时间无法对应：{name}。"
+                )
+            frame[name] = field
+    if fields:
+        raise SolverError(f"CalculiX DAT 存在无法对应 FRD 的分析步和增量：{sorted(fields)}。")
+    parsed["fields"] = _frame_fields(history[-1])
+
+
+def _frame_fields(frame: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in frame.items() if key not in _FRAME_METADATA}
 
 
 def _steps_from_history(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """把 FRD 的逐帧记录整理为与 ODB 一致的分析步结构。"""
+    """保持 FRD 原生增量编号，不用列表下标替代帧标识。"""
 
     grouped: dict[int, list[dict[str, Any]]] = {}
     for frame in history:
-        step_index = frame.get("step_index")
-        if not isinstance(step_index, int):
-            continue
-        grouped.setdefault(step_index, []).append(frame)
+        grouped.setdefault(frame["step_index"], []).append(frame)
     steps: list[dict[str, Any]] = []
     for step_index, frames in sorted(grouped.items()):
-        fields = {
-            key: value
-            for key, value in frames[-1].items()
-            if key not in {"step_index", "frame_index", "frame_role"}
-        }
         steps.append(
             {
                 "name": f"step-{step_index}",
-                "frame": len(frames) - 1,
-                "fields": fields,
+                "frame": frames[-1]["frame_index"],
+                "fields": _frame_fields(frames[-1]),
                 "frames": [
                     {
-                        "frame_index": index,
-                        "frame_role": frame.get("frame_role"),
-                        "fields": {
-                            key: value
-                            for key, value in frame.items()
-                            if key not in {"step_index", "frame_index", "frame_role"}
-                        },
+                        **{key: value for key, value in frame.items() if key in _FRAME_METADATA},
+                        "fields": _frame_fields(frame),
                     }
-                    for index, frame in enumerate(frames)
+                    for frame in frames
                 ],
                 "history": {},
             }
         )
     return steps
+
+
+def read_frd_tetrahedra(
+    path: Path, element_type: ElementType
+) -> tuple[dict[int, tuple[int, ...]], dict[int, int]]:
+    """读取 ASCII FRD 的 3C 单元块，保留求解器写出的节点顺序和材料编号。"""
+
+    kind, arity = {ElementType.C3D4: (3, 4), ElementType.C3D10: (6, 10)}[element_type]
+    elements: dict[int, tuple[int, ...]] = {}
+    materials: dict[int, int] = {}
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            if line[:6].strip() == "3C":
+                break
+        else:
+            raise ValueError("FRD 不包含 3C 单元块。")
+        for line in stream:
+            if line[:3].strip() == "-3":
+                return elements, materials
+            if line[:3].strip() != "-1" or int(line[13:18]) != kind:
+                raise ValueError(f"FRD 单元块包含非 {element_type.value} 记录。")
+            label = int(line[3:13])
+            connectivity = next(stream, "")
+            if (
+                label in elements
+                or connectivity[:3].strip() != "-2"
+                or len(connectivity.rstrip()) != 3 + 10 * arity
+            ):
+                raise ValueError(f"FRD 单元 {label} 缺少有效且唯一的四面体连接。")
+            elements[label] = tuple(
+                int(connectivity[i : i + 10]) for i in range(3, 3 + 10 * arity, 10)
+            )
+            materials[label] = int(line[23:28])
+    raise ValueError("FRD 单元块未闭合。")
 
 
 def _parse_frd_coordinates(lines: list[str]) -> dict[int, tuple[float, float, float]]:
@@ -1907,157 +1655,13 @@ def _parse_frd_coordinates(lines: list[str]) -> dict[int, tuple[float, float, fl
         if not active or not line.startswith(" -1"):
             continue
         parsed = _parse_frd_data_line(line[3:])
-        if parsed is None or len(parsed[1]) < 4:
-            continue
+        if parsed is None or len(parsed[1]) != 4:
+            raise SolverError("CalculiX FRD 节点坐标记录无效。")
         node, values = parsed
+        if node < 1 or node in coordinates or not all(isfinite(value) for value in values[1:]):
+            raise SolverError(f"CalculiX FRD 节点 {node} 重复、标签无效或坐标非有限数。")
         coordinates[node] = (values[1], values[2], values[3])
     return coordinates
-
-
-def _parse_frd_step_number(line: str, default: int) -> int:
-    """读取 FRD ``1PSTEP`` 记录中的分析步编号。
-
-    CalculiX 的 FRD 文件把每一种输出量写成独立的 ``1PSTEP`` 区块。
-    第一个数是输出区块序号，最后一个数是分析步编号；输出区块序号
-    在同一分析步内随字段类型递增，不能直接作为物理结果帧编号。
-    ``_merge_frd_history`` 按分析步及字段类别内的出现顺序建立帧键。
-    """
-
-    parts = line.split()
-    if len(parts) < 2:
-        return default
-    try:
-        step_index = int(parts[-1])
-    except ValueError:
-        return default
-    if step_index < 1:
-        return default
-    return step_index
-
-
-def _merge_frd_history(
-    displacement_frames: list[dict[int, tuple[float, float, float]]],
-    displacement_steps: list[int],
-    stress_frames: list[dict[int, tuple[float, float, float, float, float, float]]],
-    stress_steps: list[int],
-    strain_frames: list[dict[int, tuple[float, ...]]],
-    strain_steps: list[int],
-    volume_frames: list[dict[int, float]],
-    volume_steps: list[int],
-    reaction_frames: list[dict[int, tuple[float, float, float]]],
-    reaction_steps: list[int],
-    energy_frames: list[dict[int, float]],
-    energy_steps: list[int],
-) -> list[dict[str, Any]]:
-    """按显式 FRD 记录键合并字段，保留缺失字段和多输出帧。
-
-    字段数组不能按位置拼接：某个字段缺失时，后续数组位置仍然有效，
-    但它们已经不再对应同一个分析步。以 ``(step_index, frame_index)``
-    为键合并可避免把稀疏输出误归入相邻分析步。
-    """
-
-    grouped: dict[tuple[int, int], dict[str, Any]] = {}
-
-    def add(
-        name: str,
-        frames: list[Any],
-        keys: list[int],
-        field: Any,
-    ) -> None:
-        occurrences: dict[int, int] = {}
-        for values, step_index in zip(frames, keys, strict=True):
-            occurrence = occurrences.get(step_index, 0) + 1
-            occurrences[step_index] = occurrence
-            grouped.setdefault((step_index, occurrence), {})[name] = field(values)
-
-    add(
-        "displacement",
-        displacement_frames,
-        displacement_steps,
-        lambda values: {
-            "location": "node",
-            "unit": "mm",
-            "components": ["ux", "uy", "uz"],
-            "values": {str(node): list(value) for node, value in values.items()},
-        },
-    )
-    add(
-        "stress",
-        stress_frames,
-        stress_steps,
-        lambda values: {
-            "location": "node",
-            "unit": "MPa",
-            "components": ["sxx", "syy", "szz", "sxy", "syz", "sxz"],
-            "values": {str(node): list(value) for node, value in values.items()},
-        },
-    )
-    add(
-        "strain",
-        strain_frames,
-        strain_steps,
-        lambda values: {
-            "location": "node",
-            "unit": "",
-            "values": {str(node): list(value) for node, value in values.items()},
-        },
-    )
-    add(
-        "volume",
-        volume_frames,
-        volume_steps,
-        lambda values: {
-            "location": "element",
-            "unit": "mm^3",
-            "values": {str(node): value for node, value in values.items()},
-        },
-    )
-    add(
-        "reaction_force",
-        reaction_frames,
-        reaction_steps,
-        lambda values: {
-            "location": "node",
-            "unit": "N",
-            "components": ["rf1", "rf2", "rf3"],
-            "values": {str(node): list(value) for node, value in values.items()},
-        },
-    )
-
-    def energy_fields(values: dict[int, float]) -> dict[str, Any]:
-        energy_values = {str(node): value for node, value in values.items()}
-        payload = {
-            "location": "element",
-            "unit": "N*mm",
-            "components": ["energy"],
-            "values": energy_values,
-        }
-        return {
-            "energy": payload,
-            "strain_energy_density": {
-                "location": "element",
-                "unit": "N/mm^2",
-                "values": dict(energy_values),
-            },
-        }
-
-    occurrences: dict[int, int] = {}
-    for values, step_index in zip(energy_frames, energy_steps, strict=True):
-        occurrence = occurrences.get(step_index, 0) + 1
-        occurrences[step_index] = occurrence
-        grouped.setdefault((step_index, occurrence), {}).update(energy_fields(values))
-
-    history: list[dict[str, Any]] = []
-    for (step_index, frame_index), fields in sorted(grouped.items()):
-        history.append(
-            {
-                "step_index": step_index,
-                "frame_index": frame_index,
-                "frame_role": "solution",
-                **fields,
-            }
-        )
-    return history
 
 
 def _max_abs_component_on_axis(

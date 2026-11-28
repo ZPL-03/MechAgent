@@ -2,9 +2,12 @@ import { useI18n } from "./i18n/LocaleProvider";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import type { VisualizationScene } from "./types";
+import type { CADSurfacePreview, VisualizationScene } from "./types";
+import { applyCADColors, bindCADPicking, buildCADActor, type CADView } from "./lib/cadViewport";
+import { meshSurface } from "./lib/meshTopology";
 
 export type RenderMode = VisualizationScene["mode"];
+type MeshSurface = ReturnType<typeof meshSurface>;
 type SceneField = NonNullable<VisualizationScene["fields"]>[number];
 type SceneNode = VisualizationScene["nodes"][number];
 type SceneLoad = NonNullable<VisualizationScene["loads"]>[number];
@@ -24,10 +27,7 @@ const AXIS_INDEX: Record<AxisName, 0 | 1 | 2> = {
   z: 2,
 };
 
-type Props = {
-  scene: VisualizationScene;
-  mode: RenderMode;
-};
+type Props = { scene: VisualizationScene; topology?: VisualizationScene; mode: RenderMode } | { cad: CADView };
 
 const GEOMETRY_COLORS = {
   fill: new THREE.Color("#dbeafe"),
@@ -37,6 +37,13 @@ const GEOMETRY_COLORS = {
   point: new THREE.Color("#dc2626"),
 };
 
+const FIELD_SOURCES = {
+  frd_node: "CalculiX FRD · 节点",
+  frd_section: "CalculiX FRD · 截面归并",
+  odb_node: "Abaqus ODB · 节点",
+  solver_node: "求解输出 · 节点",
+} as const;
+
 const VIEW_PRESETS: Array<{ key: ViewPreset; label: string; title: string }> = [
   { key: "iso", label: "ISO", title: "等轴视图" },
   { key: "top", label: "TOP", title: "俯视图" },
@@ -44,17 +51,34 @@ const VIEW_PRESETS: Array<{ key: ViewPreset; label: string; title: string }> = [
   { key: "right", label: "RIGHT", title: "右视图" },
 ];
 
-export function ThreeViewport({ scene, mode }: Props) {
+export function ThreeViewport(props: Props) {
+  const cad = "cad" in props ? props.cad : undefined;
+  const scene = "scene" in props ? props.scene : undefined;
+  const topology = "scene" in props ? props.topology ?? props.scene : undefined;
+  const requestedMode = "mode" in props ? props.mode : "geometry";
   const { t } = useI18n();
   const hostRef = useRef<HTMLDivElement | null>(null);
   const axisHostRef = useRef<HTMLDivElement | null>(null);
   const fieldSelectId = useId();
   const [selectedFieldKey, setSelectedFieldKey] = useState("");
-  // 让尺寸变化回调读取当前场景与模式，以便重新适配相机距离。
-  const sceneRef = useRef(scene);
-  const modeRef = useRef(mode);
-  sceneRef.current = scene;
-  modeRef.current = mode;
+  const [webglUnavailable, setWebglUnavailable] = useState(false);
+  const surface = useMemo(() => topology && meshSurface(topology), [topology]);
+  const fields = useMemo(() => scene ? resultFields(scene) : [], [scene]);
+  const activeField = fields.find((field) => field.key === selectedFieldKey) ?? fields[0];
+  const mode = requestedMode === "result" && !activeField ? "mesh" : requestedMode;
+  const fittedTopology = useRef<VisualizationScene | CADSurfacePreview | undefined>(undefined);
+  const cadSurface = cad?.surface;
+  const cadGeometry = cad?.geometry;
+  const cadBounds = useMemo(() => cadGeometry && ({
+    min: cadGeometry.bbox_min, max: cadGeometry.bbox_max,
+  }), [cadGeometry]);
+  const bounds = useMemo(() => cadBounds ?? (scene && viewBounds(scene, mode)), [cadBounds, scene, mode]);
+  const geometryType = scene?.geometry_type ?? "solid";
+  // 尺寸变化和鼠标选择都读取当前图形上下文，不捕获旧文件或分析帧。
+  const boundsRef = useRef(bounds);
+  const cadRef = useRef(cad);
+  boundsRef.current = bounds;
+  cadRef.current = cad;
   const stateRef = useRef<{
     renderer: THREE.WebGLRenderer;
     threeScene: THREE.Scene;
@@ -76,22 +100,18 @@ export function ThreeViewport({ scene, mode }: Props) {
       return;
     }
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: true,
-      powerPreference: "high-performance",
-      preserveDrawingBuffer: true,
-    });
+    const renderer = createViewportRenderer(true);
+    const axisRenderer = renderer ? createViewportRenderer(false) : null;
+    if (!renderer || !axisRenderer) {
+      renderer?.dispose();
+      setWebglUnavailable(true);
+      return;
+    }
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.setClearColor(viewportClearColor(), 1);
     renderer.domElement.className = "three-canvas";
     host.appendChild(renderer.domElement);
 
-    const axisRenderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: true,
-      powerPreference: "high-performance",
-    });
     axisRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     axisRenderer.setClearColor(0x000000, 0);
     axisRenderer.domElement.className = "axis-gizmo-canvas";
@@ -156,7 +176,7 @@ export function ThreeViewport({ scene, mode }: Props) {
       camera.aspect = width / height;
       camera.updateProjectionMatrix();
       // 宽高比变化后重新适配相机距离，保证模型完整居中。
-      refitCameraDistance(camera, controls, sceneRef.current, modeRef.current);
+      if (boundsRef.current) refitCameraDistance(camera, controls, boundsRef.current);
 
       const axisRect = axisHost.getBoundingClientRect();
       axisRenderer.setSize(
@@ -170,6 +190,7 @@ export function ThreeViewport({ scene, mode }: Props) {
     resizeObserver.observe(axisHost);
 
     controls.addEventListener("change", scheduleRender);
+    const stopPicking = bindCADPicking(renderer.domElement, camera, root, () => cadRef.current);
     scheduleRender();
 
     stateRef.current = {
@@ -192,6 +213,7 @@ export function ThreeViewport({ scene, mode }: Props) {
         window.cancelAnimationFrame(pendingFrame);
       }
       controls.removeEventListener("change", scheduleRender);
+      stopPicking();
       controls.dispose();
       disposeObject(root);
       disposeObject(axisRoot);
@@ -212,17 +234,32 @@ export function ThreeViewport({ scene, mode }: Props) {
     if (!state) {
       return;
     }
-    const activeField = fieldByKey(scene, selectedFieldKey);
-    rebuildScene(
-      state.root,
-      state.camera,
-      state.controls,
-      scene,
-      mode,
-      activeField,
-    );
+    if (cadSurface && cadBounds) {
+      clearGroup(state.root);
+      state.root.add(buildReferenceGrid(cadBounds, Math.max(
+        ...cadBounds.max.map((upper, axis) => upper - cadBounds.min[axis]), 1,
+      )));
+      state.root.add(buildCADActor(cadSurface, midpoint(cadBounds.min, cadBounds.max)));
+      updateCADColors(state.root, cadRef.current);
+    } else if (scene && surface) {
+      rebuildScene(state.root, scene, mode, activeField, surface);
+    }
+    // 场和面用途的变化不重新定位；切换文件或求解网格时重新适配。
+    const identity = topology ?? cadSurface;
+    if (bounds && fittedTopology.current !== identity) {
+      orientCamera(state.camera, state.controls, bounds, geometryType, mode, "iso");
+      fittedTopology.current = identity;
+    }
     state.render();
-  }, [scene, mode, selectedFieldKey]);
+  }, [scene, mode, activeField, surface, topology, cadSurface, cadBounds, bounds, geometryType]);
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (state && cadRef.current) {
+      updateCADColors(state.root, cadRef.current);
+      state.render();
+    }
+  }, [cad?.activeFace, cad?.roles]);
 
   // 只更新主题材质，保留用户设置的相机位置。
   useEffect(() => {
@@ -242,6 +279,7 @@ export function ThreeViewport({ scene, mode }: Props) {
       ) {
         grid.material.color.copy(viewportGridColor());
       }
+      updateCADColors(state.root, cadRef.current);
       state.render();
     });
     observer.observe(document.documentElement, {
@@ -251,45 +289,54 @@ export function ThreeViewport({ scene, mode }: Props) {
     return () => observer.disconnect();
   }, []);
 
-  const fields = useMemo(() => resultFields(scene), [scene]);
-  const activeField = fieldByKey(scene, selectedFieldKey);
-  const summaryField = mode === "result" ? activeField : defaultField(scene);
-  const summary = sceneSummary(scene, mode, summaryField, t);
-
-  useEffect(() => {
-    setSelectedFieldKey(defaultField(scene).key);
-  }, [scene]);
+  const summary = scene && sceneSummary(scene, mode, activeField, surface?.tetrahedral ?? false, t);
+  const locatedOrder = cad?.activeFace ? cad.faceOrders.get(cad.activeFace) : undefined;
+  const locatedRole = cad?.activeFace ? cad.roles[cad.activeFace] : undefined;
+  const uniformField = activeField?.min === activeField?.max;
 
   function applyView(view: ViewPreset) {
     const state = stateRef.current;
-    if (!state) {
+    if (!state || !bounds) {
       return;
     }
-    orientCamera(state.camera, state.controls, scene, mode, view);
+    orientCamera(state.camera, state.controls, bounds, geometryType, mode, view);
     state.render();
+  }
+
+  if (webglUnavailable) {
+    return (
+      <p className="caption" role="status">{t(cad
+        ? "无法创建 WebGL 视图。可在面清单中选择。"
+        : "无法创建 WebGL 视图。报告与求解文件仍可下载。")}</p>
+    );
   }
 
   return (
     <div
       className="three-viewport"
-      aria-label={t("{0} {1} 3D 视图", scene.geometry_type, summary.label)}
+      aria-label={cad ? t("CAD 曲面预览") : t("{0} {1} 3D 视图", geometryType, summary?.label ?? "")}
     >
-      <div ref={hostRef} className="three-stage" />
+      <div ref={hostRef} className={`three-stage${cad ? " cad-preview-stage" : ""}`} />
       <div
         ref={axisHostRef}
         className="axis-gizmo-stage"
         aria-label={t("跟随视角的 XYZ 全局坐标系")}
       />
-      <div className="three-overlay" aria-hidden="true">
-        <span>{t(summary.label)}</span>
-        <span>{t(summary.mesh)}</span>
-        <span>
-          {t(summary.scalarLabel)} · {formatScalar(activeField.min)} ~{" "}
-          {formatScalar(activeField.max)}
-        </span>
-      </div>
+      {cad ? (
+        <div className="three-overlay" role="status">
+          <span>{t("{0} 个 CAD 面", cad.geometry.face_count)}</span>
+          {locatedOrder !== undefined && (
+            <span>{t("面 {0}", locatedOrder)} · {t(locatedRole === "fixed" ? "固定" : locatedRole === "loaded" ? "受载" : "未使用")}</span>
+          )}
+        </div>
+      ) : scene && summary && (
+        <div className="three-overlay" aria-hidden="true">
+          <span>{t(summary.label)}</span>
+          <span>{scene.mesh.element_type && `${scene.mesh.element_type} · `}{summary.mesh}</span>
+        </div>
+      )}
       <div className="three-controls" aria-label={t("3D 视图控制")}>
-        {mode === "result" && fields.length > 1 && (
+        {mode === "result" && activeField && fields.length > 1 && (
           <div className="field-switch" role="group" aria-label={t("结果场量")}>
             <label htmlFor={fieldSelectId}>{t("场量")}</label>
             <select
@@ -319,22 +366,35 @@ export function ThreeViewport({ scene, mode }: Props) {
           ))}
         </div>
       </div>
-      {mode === "result" && (
-        <div className="three-legend" aria-hidden="true">
-          <span>{t(summary.scalarLabel)}</span>
-          <i />
+      {scene && summary && mode === "result" && activeField && (
+        <div className="three-legend" role="group" aria-label={t("场量图例")}>
+          <span>{summary.scalarLabel}</span>
+          <i aria-hidden="true" style={uniformField ? { background: scalarColor(activeField.min, activeField.min, 1).getStyle() } : undefined} />
           <div>
             <small>{formatScalar(activeField.min)}</small>
-            <small>{formatScalar(activeField.max)}</small>
+            {!uniformField && <small>{formatScalar(activeField.max)}</small>}
           </div>
-          <small>
-            {t("变形 ×")}
-            {formatScale(scene.deformation_scale)}
-          </small>
+          {activeField.source && <small>{t(FIELD_SOURCES[activeField.source])}</small>}
+          {fields.some((field) => field.kind === "displacement") && (
+            <small>{t("变形 ×")}{formatScale(scene.deformation_scale)}</small>
+          )}
         </div>
       )}
     </div>
   );
+}
+
+function createViewportRenderer(main: boolean): THREE.WebGLRenderer | null {
+  const canvas = document.createElement("canvas");
+  const options = {
+    antialias: true,
+    alpha: true,
+    powerPreference: "high-performance" as const,
+    preserveDrawingBuffer: main,
+  };
+  // 先检查 WebGL2 上下文；不能创建时仍保留报告和产物入口。
+  if (!canvas.getContext("webgl2", options)) return null;
+  return new THREE.WebGLRenderer({ canvas, ...options });
 }
 
 function viewportColor(token: string, fallback: string): THREE.Color {
@@ -452,19 +512,32 @@ function buildAxisLabel(text: string, color: string) {
   return sprite;
 }
 
-function rebuildScene(
-  root: THREE.Group,
-  camera: THREE.PerspectiveCamera,
-  controls: OrbitControls,
-  scene: VisualizationScene,
-  mode: RenderMode,
-  field: SceneField,
-) {
+function clearGroup(root: THREE.Group) {
   for (const child of [...root.children]) {
     root.remove(child);
     disposeObject(child);
   }
+}
 
+function updateCADColors(root: THREE.Group, cad: CADView | undefined) {
+  if (!cad) return;
+  applyCADColors(root, cad, {
+    neutral: viewportColor("--color-cad-face", "#9aaec4"),
+    edge: viewportColor("--color-cad-edge", "#344257"),
+    fixed: viewportColor("--color-cad-fixed", "#347386"),
+    loaded: viewportColor("--color-cad-loaded", "#a5631d"),
+    selected: viewportColor("--color-primary", "#245fc0"),
+  });
+}
+
+function rebuildScene(
+  root: THREE.Group,
+  scene: VisualizationScene,
+  mode: RenderMode,
+  field: SceneField | undefined,
+  surface: MeshSurface,
+) {
+  clearGroup(root);
   const bounds = viewBounds(scene, mode);
   const center = midpoint(bounds.min, bounds.max);
   const span = Math.max(
@@ -476,18 +549,15 @@ function rebuildScene(
 
   root.add(buildReferenceGrid(bounds, span));
 
-  if (mode === "geometry") {
+  if (mode === "geometry" && !surface.tetrahedral && (scene.loads?.length || scene.geometry_type === "beam")) {
     root.add(buildGeometryActor(scene, span, center));
-  } else if (mode === "mesh") {
-    root.add(buildMeshActor(scene, false, field));
-  } else {
-    root.add(buildMeshActor(scene, true, field));
-  }
-  if (mode === "geometry") {
     root.add(buildBoundaryLoadOverlay(scene, bounds, span));
+  } else if (scene.geometry_type.toLowerCase() === "beam") {
+    root.add(buildBeamFieldActor(scene, mode === "result", field));
+  } else {
+    root.add(buildMeshActor(scene, mode, field, surface));
   }
 
-  orientCamera(camera, controls, scene, mode, "iso");
 }
 
 function buildReferenceGrid(
@@ -1181,141 +1251,70 @@ function isEndFaceRegion(region: string) {
 
 function buildMeshActor(
   scene: VisualizationScene,
-  deformed: boolean,
-  field: SceneField,
-): THREE.Object3D {
-  if (scene.geometry_type.toLowerCase() === "beam") {
-    return buildBeamFieldActor(scene, deformed, field);
-  }
-
+  mode: RenderMode,
+  field: SceneField | undefined,
+  surface: MeshSurface,
+): THREE.Group {
   const group = new THREE.Group();
+  if (!surface.nodes.length) return group;
+
+  const deformed = mode === "result";
+  const solid = scene.geometry_type.toLowerCase() === "solid";
   const points = new Map(scene.nodes.map((node) => [node.id, node]));
-  const positions: number[] = [];
-  const colors: number[] = [];
-  const linePositions: number[] = [];
-  const scalarRange = field.max - field.min || 1;
-  const surfacePositions: number[] = [];
-  const surfaceColors: number[] = [];
-
-  for (const element of scene.elements) {
-    const triangles = elementSurfaceTriangles(element.nodes);
-    for (const triangle of triangles) {
-      for (const nodeIndex of triangle) {
-        const node = points.get(nodeIndex);
-        if (!node) {
-          continue;
-        }
-        const position = viewNodePosition(scene, node, deformed);
-        surfacePositions.push(...position);
-        if (deformed) {
-          const color = scalarColor(
-            nodeFieldValue(node, field),
-            field.min,
-            scalarRange,
-          );
-          surfaceColors.push(color.r, color.g, color.b);
-        } else {
-          surfaceColors.push(0.86, 0.91, 0.96);
-        }
-      }
+  const indices = new Map(surface.nodes.map((label, index) => [label, index]));
+  const positions = new Float32Array(surface.nodes.length * 3);
+  const colors = new Float32Array(positions.length);
+  const scalarRange = field ? field.max - field.min || 1 : 1;
+  for (const [index, label] of surface.nodes.entries()) {
+    const node = points.get(label)!;
+    positions.set(viewNodePosition(scene, node, deformed), index * 3);
+    if (deformed && field) {
+      const color = scalarColor(nodeFieldValue(node, field), field.min, scalarRange);
+      colors.set([color.r, color.g, color.b], index * 3);
     }
   }
+  const positionAttribute = new THREE.BufferAttribute(positions, 3);
+  const colorAttribute = new THREE.BufferAttribute(colors, 3);
+  const surfaceGeometry = new THREE.BufferGeometry();
+  surfaceGeometry.setAttribute("position", positionAttribute);
+  surfaceGeometry.setIndex(surface.triangles.flatMap((face) => face.map((id) => indices.get(id)!)));
+  if (deformed) surfaceGeometry.setAttribute("color", colorAttribute);
 
-  if (surfacePositions.length > 0) {
-    const surfaceGeometry = new THREE.BufferGeometry();
-    surfaceGeometry.setAttribute(
-      "position",
-      new THREE.Float32BufferAttribute(surfacePositions, 3),
-    );
-    surfaceGeometry.setAttribute(
-      "color",
-      new THREE.Float32BufferAttribute(surfaceColors, 3),
-    );
-    surfaceGeometry.computeVertexNormals();
-    const surface = new THREE.Mesh(
-      surfaceGeometry,
-      new THREE.MeshBasicMaterial({
-        side: THREE.DoubleSide,
-        transparent: true,
-        vertexColors: true,
-        opacity: deformed ? (field.kind === "stress" ? 0.92 : 0.78) : 0.08,
-        depthWrite: false,
-      }),
-    );
-    surface.renderOrder = deformed ? 1 : 0;
-    group.add(surface);
-  }
-
-  for (const element of scene.elements) {
-    const edges = elementEdges(element.nodes);
-    for (const [startIndex, endIndex] of edges) {
-      const start = points.get(startIndex);
-      const end = points.get(endIndex);
-      if (!start || !end) {
-        continue;
-      }
-      const startPosition = viewNodePosition(scene, start, deformed);
-      const endPosition = viewNodePosition(scene, end, deformed);
-      linePositions.push(...startPosition, ...endPosition);
-    }
-  }
+  const surfaceMaterial = deformed
+    ? new THREE.MeshBasicMaterial({ side: THREE.DoubleSide, vertexColors: true })
+    : new THREE.MeshStandardMaterial({ side: THREE.DoubleSide, color: GEOMETRY_COLORS.fill, roughness: 0.7 });
+  if (!deformed) surfaceGeometry.computeVertexNormals();
+  const skin = new THREE.Mesh(surfaceGeometry, surfaceMaterial);
+  // 深度缓冲遮挡背面边线，偏移量让同一表面的线框可见。
+  surfaceMaterial.polygonOffset = true;
+  surfaceMaterial.polygonOffsetFactor = 1;
+  surfaceMaterial.polygonOffsetUnits = 1;
+  group.add(skin);
+  if (mode === "geometry") return group;
 
   const lineGeometry = new THREE.BufferGeometry();
-  lineGeometry.setAttribute(
-    "position",
-    new THREE.Float32BufferAttribute(linePositions, 3),
-  );
-  const lineMaterial = new THREE.LineBasicMaterial({
-    color: deformed
-      ? field.kind === "stress"
-        ? 0x334155
-        : GEOMETRY_COLORS.result
-      : GEOMETRY_COLORS.edge,
+  lineGeometry.setAttribute("position", positionAttribute);
+  lineGeometry.setIndex(surface.edges.flatMap((edge) => edge.map((id) => indices.get(id)!)));
+  const lineSegments = new THREE.LineSegments(lineGeometry, new THREE.LineBasicMaterial({
+    color: deformed ? GEOMETRY_COLORS.mesh : GEOMETRY_COLORS.edge,
+    opacity: deformed ? 0.24 : 0.94,
     transparent: true,
-    opacity: deformed ? (field.kind === "stress" ? 0.26 : 0.72) : 0.98,
-    depthTest: deformed,
     depthWrite: false,
-  });
-  const lineSegments = new THREE.LineSegments(lineGeometry, lineMaterial);
-  lineSegments.renderOrder = deformed ? 2 : 3;
+  }));
+  lineSegments.renderOrder = 1;
   group.add(lineSegments);
 
-  for (const node of scene.nodes) {
-    const position = viewNodePosition(scene, node, deformed);
-    positions.push(...position);
-    const color = scalarColor(
-      nodeFieldValue(node, field),
-      field.min,
-      scalarRange,
-    );
-    colors.push(color.r, color.g, color.b);
+  if (!deformed && !solid) {
+    const pointGeometry = new THREE.BufferGeometry();
+    pointGeometry.setAttribute("position", positionAttribute);
+    const nodePoints = new THREE.Points(pointGeometry, new THREE.PointsMaterial({
+      color: GEOMETRY_COLORS.edge,
+      size: 2.2,
+      depthWrite: false,
+    }));
+    nodePoints.renderOrder = 2;
+    group.add(nodePoints);
   }
-
-  const pointGeometry = new THREE.BufferGeometry();
-  pointGeometry.setAttribute(
-    "position",
-    new THREE.Float32BufferAttribute(positions, 3),
-  );
-  if (deformed) {
-    pointGeometry.setAttribute(
-      "color",
-      new THREE.Float32BufferAttribute(colors, 3),
-    );
-  }
-  const pointMaterial = new THREE.PointsMaterial({
-    color: deformed ? 0xffffff : GEOMETRY_COLORS.edge,
-    size: deformed ? 4.5 : 2.2,
-    sizeAttenuation: true,
-    vertexColors: deformed,
-    transparent: true,
-    opacity: deformed ? 0.92 : 0.48,
-    depthTest: deformed,
-    depthWrite: false,
-  });
-  const nodePoints = new THREE.Points(pointGeometry, pointMaterial);
-  nodePoints.renderOrder = deformed ? 3 : 4;
-  group.add(nodePoints);
-
   return group;
 }
 
@@ -1469,7 +1468,7 @@ function plateSlots(
 function buildBeamFieldActor(
   scene: VisualizationScene,
   deformed: boolean,
-  field: SceneField,
+  field: SceneField | undefined,
 ): THREE.Object3D {
   const group = new THREE.Group();
   const orderedNodes = [...scene.nodes].sort(
@@ -1546,13 +1545,13 @@ function beamSection(scene: VisualizationScene, span: number): BeamSection {
 function buildSegmentedBeamBody(
   points: THREE.Vector3[],
   nodes: SceneNode[],
-  field: SceneField,
+  field: SceneField | undefined,
   section: BeamSection,
   deformed: boolean,
   reference: boolean,
 ): THREE.Object3D {
   const group = new THREE.Group();
-  const scalarRange = field.max - field.min || 1;
+  const scalarRange = field ? field.max - field.min || 1 : 1;
   for (let index = 0; index < points.length - 1; index += 1) {
     const start = points[index];
     const end = points[index + 1];
@@ -1563,16 +1562,12 @@ function buildSegmentedBeamBody(
     }
     const tangent = direction.normalize();
     const center = start.clone().add(end).multiplyScalar(0.5);
-    const startValue = nodes[index]
-      ? nodeFieldValue(nodes[index], field)
-      : field.min;
-    const endValue = nodes[index + 1]
-      ? nodeFieldValue(nodes[index + 1], field)
-      : startValue;
-    const averageValue = (startValue + endValue) / 2;
+    const averageValue = field
+      ? (nodeFieldValue(nodes[index], field) + nodeFieldValue(nodes[index + 1], field)) / 2
+      : 0;
     const color = reference
       ? new THREE.Color("#8798aa")
-      : deformed
+      : deformed && field
         ? scalarColor(averageValue, field.min, scalarRange)
         : new THREE.Color("#9bc3e8");
     group.add(
@@ -1747,7 +1742,7 @@ function nodePosition(
   deformed: boolean,
   deformationScale: number,
 ): [number, number, number] {
-  if (!deformed) {
+  if (!deformed || !node.displacement) {
     return node.position;
   }
   return [
@@ -1783,115 +1778,17 @@ function vectorFromArray(point: [number, number, number]) {
   return new THREE.Vector3(point[0], point[1], point[2]);
 }
 
-function viewBounds(scene: VisualizationScene, mode: RenderMode) {
-  const deformed = mode === "result";
-  const points = scene.nodes.map((node) =>
-    viewNodePosition(scene, node, deformed),
-  );
-  if (points.length === 0) {
-    const bounds =
-      mode === "result" ? scene.bounds.deformed : scene.bounds.original;
-    return {
-      min: viewPosition(scene, bounds.min),
-      max: viewPosition(scene, bounds.max),
-    };
-  }
-  return {
-    min: [
-      Math.min(...points.map((point) => point[0])),
-      Math.min(...points.map((point) => point[1])),
-      Math.min(...points.map((point) => point[2])),
-    ] as [number, number, number],
-    max: [
-      Math.max(...points.map((point) => point[0])),
-      Math.max(...points.map((point) => point[1])),
-      Math.max(...points.map((point) => point[2])),
-    ] as [number, number, number],
-  };
-}
-
-function elementEdges(nodes: number[]): Array<[number, number]> {
-  if (nodes.length === 2) {
-    return [[nodes[0], nodes[1]]];
-  }
-  if (nodes.length === 3) {
-    return [
-      [nodes[0], nodes[1]],
-      [nodes[1], nodes[2]],
-      [nodes[2], nodes[0]],
-    ];
-  }
-  if (nodes.length === 4) {
-    return [
-      [nodes[0], nodes[1]],
-      [nodes[1], nodes[2]],
-      [nodes[2], nodes[3]],
-      [nodes[3], nodes[0]],
-    ];
-  }
-  if (nodes.length >= 8) {
-    return [
-      [nodes[0], nodes[1]],
-      [nodes[1], nodes[2]],
-      [nodes[2], nodes[3]],
-      [nodes[3], nodes[0]],
-      [nodes[4], nodes[5]],
-      [nodes[5], nodes[6]],
-      [nodes[6], nodes[7]],
-      [nodes[7], nodes[4]],
-      [nodes[0], nodes[4]],
-      [nodes[1], nodes[5]],
-      [nodes[2], nodes[6]],
-      [nodes[3], nodes[7]],
-    ];
-  }
-  const edges: Array<[number, number]> = [];
-  for (let index = 0; index < nodes.length - 1; index += 1) {
-    edges.push([nodes[index], nodes[index + 1]]);
-  }
-  return edges;
-}
-
-function elementSurfaceTriangles(
-  nodes: number[],
-): Array<[number, number, number]> {
-  if (nodes.length === 3) {
-    return [[nodes[0], nodes[1], nodes[2]]];
-  }
-  if (nodes.length === 4) {
-    return [
-      [nodes[0], nodes[1], nodes[2]],
-      [nodes[0], nodes[2], nodes[3]],
-    ];
-  }
-  if (nodes.length >= 8) {
-    const faces = [
-      [nodes[0], nodes[1], nodes[2], nodes[3]],
-      [nodes[4], nodes[5], nodes[6], nodes[7]],
-      [nodes[0], nodes[1], nodes[5], nodes[4]],
-      [nodes[1], nodes[2], nodes[6], nodes[5]],
-      [nodes[2], nodes[3], nodes[7], nodes[6]],
-      [nodes[3], nodes[0], nodes[4], nodes[7]],
-    ];
-    return faces.flatMap((face) => [
-      [face[0], face[1], face[2]] as [number, number, number],
-      [face[0], face[2], face[3]] as [number, number, number],
-    ]);
-  }
-  if (nodes.length > 4) {
-    const triangles: Array<[number, number, number]> = [];
-    for (let index = 1; index < nodes.length - 1; index += 1) {
-      triangles.push([nodes[0], nodes[index], nodes[index + 1]]);
-    }
-    return triangles;
-  }
-  return [];
+function viewBounds(scene: VisualizationScene, mode: RenderMode): SceneBounds {
+  const bounds = mode === "result" ? scene.bounds.deformed : scene.bounds.original;
+  // 坐标变换只交换轴，可直接使用服务端场景边界，避免展开大网格的节点数组。
+  return { min: viewPosition(scene, bounds.min), max: viewPosition(scene, bounds.max) };
 }
 
 function resultFields(scene: VisualizationScene): SceneField[] {
   if (scene.fields && scene.fields.length > 0) {
     return scene.fields;
   }
+  if (!scene.has_real_results || !scene.scalar) return [];
   return [
     {
       key: "scalar",
@@ -1904,15 +1801,6 @@ function resultFields(scene: VisualizationScene): SceneField[] {
   ];
 }
 
-function defaultField(scene: VisualizationScene): SceneField {
-  return resultFields(scene)[0];
-}
-
-function fieldByKey(scene: VisualizationScene, key: string): SceneField {
-  const fields = resultFields(scene);
-  return fields.find((field) => field.key === key) ?? fields[0];
-}
-
 function nodeFieldValue(
   node: VisualizationScene["nodes"][number],
   field: SceneField,
@@ -1920,18 +1808,19 @@ function nodeFieldValue(
   const value = node.fields?.[field.key];
   return typeof value === "number" && Number.isFinite(value)
     ? value
-    : node.scalar;
+    : node.fields ? Number.NaN : node.scalar ?? Number.NaN;
 }
 
 function orientCamera(
   camera: THREE.PerspectiveCamera,
   controls: OrbitControls,
-  scene: VisualizationScene,
+  bounds: SceneBounds,
+  geometryType: string,
   mode: RenderMode,
   view: ViewPreset,
 ) {
   const directions: Record<ViewPreset, [number, number, number]> = {
-    iso: cameraOffset(scene.geometry_type, mode),
+    iso: cameraOffset(geometryType, mode),
     top: [0.0, 1.0, 0.0001],
     front: [0.0, 0.0001, 1.0],
     right: [1.0, 0.0001, 0.0],
@@ -1939,8 +1828,7 @@ function orientCamera(
   applyCameraFit(
     camera,
     controls,
-    scene,
-    mode,
+    bounds,
     normalizeDirection(directions[view]),
   );
 }
@@ -1949,26 +1837,23 @@ function orientCamera(
 function refitCameraDistance(
   camera: THREE.PerspectiveCamera,
   controls: OrbitControls,
-  scene: VisualizationScene,
-  mode: RenderMode,
+  bounds: SceneBounds,
 ) {
   const direction = normalizeDirection([
     camera.position.x - controls.target.x,
     camera.position.y - controls.target.y,
     camera.position.z - controls.target.z,
   ]);
-  applyCameraFit(camera, controls, scene, mode, direction);
+  applyCameraFit(camera, controls, bounds, direction);
 }
 
 // 按当前视口宽高比与垂直 FOV 计算包围球完整可见的距离，使模型完整居中。
 function applyCameraFit(
   camera: THREE.PerspectiveCamera,
   controls: OrbitControls,
-  scene: VisualizationScene,
-  mode: RenderMode,
+  bounds: SceneBounds,
   direction: [number, number, number],
 ) {
-  const bounds = viewBounds(scene, mode);
   const center = midpoint(bounds.min, bounds.max);
   const radius = boundingRadius(bounds);
   const distance = fitDistance(camera, radius);
@@ -2016,20 +1901,21 @@ function normalizeDirection(
 function sceneSummary(
   scene: VisualizationScene,
   mode: RenderMode,
-  field: SceneField,
+  field: SceneField | undefined,
+  tetrahedral: boolean,
   t: (text: string, ...args: Array<string | number>) => string,
 ) {
   const modeLabel =
     mode === "geometry"
-      ? "几何"
+      ? tetrahedral ? "网格外表面" : "几何"
       : mode === "mesh"
-        ? "网格拓扑"
-        : field.kind === "stress"
+        ? tetrahedral ? "外表面网格" : "网格拓扑"
+        : field?.kind === "stress"
           ? "应力云图"
           : "位移云图";
   const scalarLabel =
-    `${t(field.name)} ${field.unit ? `(${field.unit})` : ""}`.trim();
-  const meshSource = scene.has_real_mesh ? "真实网格" : "无网格证据";
+    field ? `${t(field.name)} ${field.unit ? `(${field.unit})` : ""}`.trim() : "";
+  const meshSource = scene.has_real_mesh ? "求解网格" : "无网格证据";
   return {
     label: `${t(modeLabel)} · ${scene.geometry_type}`,
     mesh: t(
@@ -2038,12 +1924,12 @@ function sceneSummary(
       scene.mesh.node_count,
       scene.mesh.element_count,
     ),
-    result: `${scalarLabel} · ${formatScalar(field.min)} ~ ${formatScalar(field.max)}`,
     scalarLabel,
   };
 }
 
 function formatScalar(value: number) {
+  if (value === 0) return "0";
   if (!Number.isFinite(value)) {
     return "N/A";
   }

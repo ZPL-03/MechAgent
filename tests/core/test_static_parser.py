@@ -275,3 +275,24 @@ def test_parser_accepts_explicit_upward_beam_load_direction() -> None:
     )
 
     assert params.loads[0].direction == (0.0, 1.0, 0.0)
+
+
+def test_parser_maps_equivalent_bilingual_load_case_inputs() -> None:
+    chinese = parse_static_model_params(
+        "梁长1000mm（长度1m）、截面20mmx40mm、材料钢，一端固支，端部向上1,200N"
+    )
+    english = parse_static_model_params(
+        "steel cantilever beam length 1 m, section 2 cm x 4 cm, fixed at one end, "
+        "1.2 kN tip force in positive y static analysis"
+    )
+
+    assert chinese.model_dump(exclude={"metadata"}) == english.model_dump(exclude={"metadata"})
+    assert english.loads[0].magnitude == 1200.0
+    assert english.loads[0].direction == (0.0, 1.0, 0.0)
+
+
+def test_parser_detects_compact_and_named_dimensions_disagreeing() -> None:
+    with pytest.raises(ValueError, match="板宽存在冲突"):
+        parse_static_model_params(
+            "矩形板300mmx200mmx5mm，板宽210mm，材料铝，四边简支，承受0.01MPa均布压力"
+        )

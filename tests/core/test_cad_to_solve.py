@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
+from typing import Any
 
 import gmsh
 import pytest
 
 from mechagent.app import MechAgent
+from mechagent.cad_archive import read_cad_result_archive
 from mechagent.config import MechAgentConfig
 from mechagent.core.adapters import AbaqusAdapter, CalculiXAdapter
 from mechagent.core.cad import (
@@ -15,15 +18,34 @@ from mechagent.core.cad import (
     GeometryCandidate,
     geometry_candidate_from_summary,
 )
+from mechagent.core.cad_mesh import CADSurfaceMesh, encode_boundary_map, prepare_cad_static
+from mechagent.core.compare import ComparisonTolerance, evaluate_reaction_balance
 from mechagent.core.exceptions import SolverError
 from mechagent.core.models import (
+    BCSpec,
+    BCType,
     ElementType,
     GeometryType,
+    LoadSpec,
+    LoadType,
     MeshSizeFieldSpec,
+    ModelParams,
     Provenance,
     RegionSpec,
 )
+from mechagent.core.results import (
+    compute_cad_continuum_digest,
+    compute_cad_physics_digest,
+    compute_physical_case_digest,
+)
 from mechagent.core.solver import SolverConfig
+from mechagent.evidence import (
+    artifact_records,
+    atomic_json,
+    runtime_provenance,
+    sha256,
+    verify_manifest,
+)
 from mechagent.orchestrator.agents import GeometryAgent
 from mechagent.orchestrator.agents.mesh import MeshAgent
 from mechagent.orchestrator.static_parser import (
@@ -245,7 +267,7 @@ def test_cad_mesh_rejects_solid_topology_for_face_region(tmp_path: Path) -> None
     output = MeshAgent(config, tmp_path / "mesh-wrong-dimension").generate_with_trace(bad_params)
 
     assert output.mesh_result.success is False
-    assert "需要 2D 拓扑实体" in (output.mesh_result.error_message or "")
+    assert "必须绑定同维度的面或边" in (output.mesh_result.error_message or "")
 
 
 def test_cad_mesh_does_not_fallback_for_unresolved_case_region(tmp_path: Path) -> None:
@@ -269,7 +291,7 @@ def test_cad_mesh_does_not_fallback_for_unresolved_case_region(tmp_path: Path) -
     )
 
     assert output.mesh_result.success is False
-    assert "没有映射到网格节点集合" in (output.mesh_result.error_message or "")
+    assert "没有映射到网格" in (output.mesh_result.error_message or "")
 
 
 def test_cad_region_without_unique_topology_is_not_executable() -> None:
@@ -308,6 +330,61 @@ def test_cad_solid_direct_mesh_preserves_region_node_sets(tmp_path: Path) -> Non
     assert "*ELEMENT, TYPE=C3D4" in mesh_text
     assert "*NSET, NSET=ROOT" in mesh_text
     assert "*NSET, NSET=END_FACE" in mesh_text
+    bound = prepare_cad_static(
+        output.model_params.model_copy(update={"mesh_file": output.mesh_result.mesh_file})
+    )
+    assert len(bound.surface_faces) == 6
+    assert not bound.unmapped_exterior_nodes
+
+
+@pytest.mark.parametrize(
+    "failure", ["surface_moved", "optimizer_unavailable", "quality_incomplete"]
+)
+def test_cad_mesh_preserves_quality_and_boundary_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    step = tmp_path / "solid.step"
+    _write_box_step(step, 30.0, 20.0, 10.0)
+    config = MechAgentConfig.model_validate({"mesher": {"cad_volume_optimization": "netgen"}})
+    params = GeometryAgent(config, tmp_path).to_model_params(
+        step, "材料钢，左端固定，右端承受10MPa轴向拉伸"
+    )
+    original_quality = gmsh.model.mesh.getElementQualities
+
+    def bad_quality(*args: Any, **kwargs: Any) -> Any:
+        return original_quality(*args, **kwargs)[:-1]
+
+    def bad_optimizer(method: str, *, niter: int, dimTags: list[tuple[int, int]]) -> None:
+        assert method == "Netgen" and niter == 3
+        assert dimTags and all(dim == 3 for dim, _ in dimTags)
+        if failure == "optimizer_unavailable":
+            raise RuntimeError("Netgen unavailable")
+        face = gmsh.model.getEntities(2)[0][1]
+        tags, _, _ = gmsh.model.mesh.getNodes(2, face, includeBoundary=True)
+        label = int(tags[0])
+        xyz, parametric, _, _ = gmsh.model.mesh.getNode(label)
+        gmsh.model.mesh.setNode(label, [float(xyz[0]) + 0.01, *xyz[1:]], parametric)
+
+    if failure == "quality_incomplete":
+        monkeypatch.setattr(gmsh.model.mesh, "getElementQualities", bad_quality)
+    else:
+        monkeypatch.setattr(gmsh.model.mesh, "optimize", bad_optimizer)
+    result = MeshAgent(config, tmp_path / "mesh-invalid").generate_with_trace(params).mesh_result
+
+    assert result.success is False and result.mesh_file is None
+    assert not list((tmp_path / "mesh-invalid").glob("*.inp"))
+    if failure == "quality_incomplete":
+        assert "质量记录不完整" in (result.error_message or "")
+        return
+    optimization = result.metadata["volume_optimization"]
+    assert optimization["initial_quality"]["min_sicn"] > 0.0
+    assert result.quality == {}
+    if failure == "surface_moved":
+        assert optimization["boundary_preserved"] is False
+        assert "改变了边界或共享面片" in (result.error_message or "")
+    else:
+        assert optimization["boundary_preserved"] is None
+        assert "Netgen unavailable" in (result.error_message or "")
 
 
 def test_cad_mesh_applies_region_bound_local_size_field(tmp_path: Path) -> None:
@@ -586,6 +663,294 @@ def test_multi_solid_cad_exposes_part_topology_without_execution_claim(tmp_path:
     assert {part["part_id"] for part in parts} == {
         item.part_id for item in analysis.candidate.parts
     }
+
+
+@pytest.fixture
+def cad_surface_model(tmp_path: Path) -> ModelParams:
+    source = tmp_path / "block.step"
+    _write_box_step(source, 100.0, 40.0, 30.0)
+    config = MechAgentConfig()
+    model = GeometryAgent(config, tmp_path).to_model_params(
+        source, "材料钢，左端固定，右端承受10MPa轴向拉伸"
+    )
+    supports = [
+        BCSpec(type=BCType.SYMMETRY, region=f"{axis}_min", dofs=[f"u{axis}"], values=[0.0])
+        for axis in "xyz"
+    ]
+    loads = [
+        LoadSpec(type=LoadType.PRESSURE, region="z_max", magnitude=2.0, direction=(0, 0, 1)),
+        LoadSpec(type=LoadType.FORCE, region="Y traction", magnitude=100.0, direction=(3, 4, 0)),
+        LoadSpec(type=LoadType.FORCE, region="Y traction", magnitude=50.0, direction=(0, -1, 0)),
+    ]
+    model = model.model_copy(update={"bcs": supports, "loads": loads})
+    case = model.to_simulation_case(provenance_confidence=1.0)
+    original = next(
+        item
+        for item in model.metadata["cad_geometry"]["region_candidates"]
+        if item["name"] == "y_max"
+    )
+    traction = RegionSpec(
+        name="Y traction",
+        kind="topology",
+        stable_id=original["topology_ids"][0],
+        topology_ids=original["topology_ids"],
+        part_ids=original["part_ids"],
+        provenance=Provenance(source="user", reference="case.y_traction", confidence=1.0),
+    )
+    case = case.model_copy(update={"regions": {**case.regions, traction.name: traction}})
+    case.ensure_execution_ready()
+    source_model = case.to_model_params()
+    output = MeshAgent(config, tmp_path / "mesh").generate_with_trace(source_model)
+    assert output.mesh_result.success, output.mesh_result.error_message
+    assert output.model_params is not None
+    return output.model_params.model_copy(update={"mesh_file": output.mesh_result.mesh_file})
+
+
+def test_cad_decks_apply_tractions_and_independent_dofs(
+    cad_surface_model: ModelParams, tmp_path: Path
+) -> None:
+    # 100×40 mm 顶面的 2 MPa 牵引与 Y+ 面两个合力叠加，轴向对称约束各自独立。
+    for adapter_type in (AbaqusAdapter, CalculiXAdapter):
+        adapter = adapter_type(SolverConfig(work_dir=tmp_path / adapter_type.__name__))
+        deck = adapter.generate_input(cad_surface_model).read_text(encoding="utf-8")
+        constraints = deck.split("*BOUNDARY\n", 1)[1].split("*", 1)[0].splitlines()
+        force_rows = deck.split("*CLOAD, OP=NEW\n", 1)[1].split("*", 1)[0].splitlines()
+        force_components: list[list[float]] = [[], [], []]
+        for row in force_rows:
+            _, dof, force = row.split(", ")
+            force_components[int(dof) - 1].append(float(force))
+        assert [math.fsum(values) for values in force_components] == pytest.approx(
+            [60.0, 30.0, 8000.0]
+        )
+        boundary = prepare_cad_static(cad_surface_model)
+        for row in constraints:
+            node, first, last, value = row.split(", ")
+            assert float(value) == 0.0 and first == last
+            assert boundary.nodes[int(node)][int(first) - 1] == pytest.approx(0.0)
+        assert {int(row.split(", ")[1]) for row in constraints} == {1, 2, 3}
+
+
+@pytest.mark.parametrize("cross_family_identity", [False, True])
+def test_cad_archive_checks_compiled_mesh_beyond_manifest_hashes(
+    tmp_path: Path, cross_family_identity: bool
+) -> None:
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    cad = archive / "block.step"
+    _write_box_step(cad, 10.0, 4.0, 3.0)
+    config = MechAgentConfig()
+    params = GeometryAgent(config, tmp_path / "cad").to_model_params(
+        cad, "材料钢，左端固定，右端承受10MPa轴向拉伸"
+    )
+    meshed = MeshAgent(config, archive / "mesh").generate_with_trace(params)
+    mesh = meshed.mesh_result.mesh_file
+    assert meshed.mesh_result.success and mesh is not None and meshed.model_params is not None
+    model = meshed.model_params.model_copy(update={"mesh_file": mesh})
+    case = model.to_simulation_case(provenance_confidence=1.0)
+    model = case.to_step_model_params(case.load_steps[0].step_id)
+    bound = prepare_cad_static(model)
+    deck = CalculiXAdapter(SolverConfig(work_dir=archive / "calculix")).generate_input(model)
+    result_path = archive / "results" / "calculix.json"
+    manifest_path = archive / "manifest.json"
+    result = {
+        "success": True,
+        "solver_version": "2.23",
+        "job_name": deck.stem,
+        "nodes": {str(label): xyz for label, xyz in bound.nodes.items()},
+        "elements": {str(label): row for label, row in bound.elements.items()},
+        "element_types": dict.fromkeys(map(str, bound.elements), bound.element_type.value),
+        "cad_element_parts": {str(label): part for label, part in bound.element_parts.items()},
+        "cad_mesh_sha256": bound.mesh_sha256,
+        "cad_continuum_digest": compute_cad_continuum_digest(case),
+        "physical_case_digest": "a" * 64,
+        "load_steps": [step.model_dump(mode="json") for step in case.load_steps],
+    }
+    if cross_family_identity:
+        result["cad_physics_digest"] = compute_cad_physics_digest(case)
+        result["physical_case_digest"] = compute_physical_case_digest(
+            case, input_mesh_sha256=bound.mesh_sha256
+        )
+    archive_data = {
+        "schema_version": 1,
+        "status": "passed",
+        "source": cad.name,
+        "source_sha256": sha256(cad),
+        "mesh": {
+            "file": mesh.name,
+            "sha256": sha256(mesh),
+            "metadata": {"quality_metric": "min_sicn", "direct_cad": True},
+            "quality": {"min_sicn": 0.5},
+        },
+        "case": case.model_dump(mode="json"),
+        "result_artifacts": {"calculix": "results/calculix.json"},
+        "provenance": runtime_provenance(tool_versions={"calculix": "2.23"}),
+    }
+
+    def seal_archive() -> None:
+        atomic_json(result_path, {**result, "input_sha256": sha256(deck)})
+        atomic_json(manifest_path, {**archive_data, "artifacts": artifact_records(archive)})
+        assert verify_manifest(manifest_path, require_provenance=True) == []
+
+    seal_archive()
+    assert read_cad_result_archive(manifest_path, "calculix", 0.3).mesh.nodes == bound.nodes
+    if cross_family_identity:
+        digest = result["physical_case_digest"]
+        result["physical_case_digest"] = "a" * 64
+        seal_archive()
+        with pytest.raises(ValueError, match="CAD 物理身份"):
+            read_cad_result_archive(manifest_path, "calculix", 0.3)
+        result["physical_case_digest"] = digest
+    lines = deck.read_text(encoding="utf-8").splitlines()
+    first_node = lines.index("*NODE") + 1
+    label, _, y, z = lines[first_node].split(",")
+    lines[first_node] = f"{label}, 0.125,{y},{z}"
+    deck.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    seal_archive()
+    with pytest.raises(ValueError, match="已执行 INP 中的网格"):
+        read_cad_result_archive(manifest_path, "calculix", 0.3)
+
+
+@pytest.mark.parametrize(
+    ("region", "magnitude", "z_position", "total"),
+    [("z_max", 2.0, 30.0, -8000.0), ("z_min", 2.0, 0.0, 8000.0), ("z_max", -2.0, 30.0, 8000.0)],
+)
+def test_cad_normal_pressure_uses_material_side_and_signed_magnitude(
+    cad_surface_model: ModelParams, region: str, magnitude: float, z_position: float, total: float
+) -> None:
+    load = LoadSpec(type=LoadType.NORMAL_PRESSURE, magnitude=magnitude, region=region)
+    boundary = prepare_cad_static(cad_surface_model.model_copy(update={"loads": [load]}))
+    assert boundary.applied_resultant == pytest.approx((0.0, 0.0, total))
+    assert boundary.nodal_loads
+    assert all(
+        dof == 3 and force * total > 0 and boundary.nodes[node][2] == pytest.approx(z_position)
+        for (node, dof), force in boundary.nodal_loads.items()
+    )
+
+
+def test_cad_reaction_balance_uses_load_scale_when_net_force_cancels(
+    cad_surface_model: ModelParams,
+) -> None:
+    loads = [
+        LoadSpec(type=LoadType.NORMAL_PRESSURE, magnitude=2.0, region=region)
+        for region in ("z_min", "z_max")
+    ]
+    model = cad_surface_model.model_copy(update={"loads": loads})
+    boundary = prepare_cad_static(model)
+    assert boundary.applied_resultant == pytest.approx((0.0, 0.0, 0.0), abs=1.0e-7)
+    reactions = {str(node): [0.0, 0.0, 0.0] for node, _ in boundary.constrained}
+    z_support = next(str(node) for node, dof in boundary.constrained if dof == 3)
+    reactions[z_support][2] = 1.0
+    result = {
+        "success": True,
+        "cad_mesh_sha256": boundary.mesh_sha256,
+        "nodes": {str(key): value for key, value in boundary.nodes.items()},
+        "fields": {"reaction_force": {"values": reactions, "source": "RF"}},
+    }
+    tolerance = ComparisonTolerance(relative=1.0e-3, absolute=1.0e-6)
+    report = evaluate_reaction_balance(result, model, tolerance=tolerance)
+    assert report.reference_force_n == pytest.approx(16000.0)
+    assert report.status == "passed"
+    reactions[z_support][2] = 25.0
+    assert evaluate_reaction_balance(result, model, tolerance=tolerance).status == "failed"
+
+
+def test_cad_decks_require_mesh_and_case_binding(
+    cad_surface_model: ModelParams, tmp_path: Path
+) -> None:
+    metadata = dict(cad_surface_model.metadata)
+    bindings = dict(metadata["case_regions"])
+    bindings["Y traction"] = {**bindings["Y traction"], "kind": "unknown"}
+    mismatched = cad_surface_model.model_copy(
+        update={"metadata": {**metadata, "case_regions": bindings}}
+    )
+    underconstrained = cad_surface_model.model_copy(update={"bcs": cad_surface_model.bcs[:1]})
+    for adapter_type in (AbaqusAdapter, CalculiXAdapter):
+        adapter = adapter_type(SolverConfig(work_dir=tmp_path / adapter_type.__name__))
+        with pytest.raises(SolverError, match="缺少直接网格文件"):
+            adapter.generate_input(cad_surface_model.model_copy(update={"mesh_file": None}))
+        with pytest.raises(SolverError, match="缺少与案例一致的面网格绑定"):
+            adapter.generate_input(mismatched)
+        with pytest.raises(SolverError, match="未消除六个刚体自由度"):
+            adapter.generate_input(underconstrained)
+    result = {"success": True, "fields": {}}
+    balance = evaluate_reaction_balance(
+        result, cad_surface_model.model_copy(update={"mesh_file": None})
+    )
+    assert balance.status == "unverified"
+    assert balance.applied_resultant is None
+
+
+def test_cad_compiler_rejects_interior_triangle_even_if_named_face(
+    cad_surface_model: ModelParams, tmp_path: Path
+) -> None:
+    # 两个四面体共用 (1,2,3)；三个节点都可出现在同一命名集合中。
+    lines = [
+        "*NODE",
+        "1, 0, 0, 0",
+        "2, 1, 0, 0",
+        "3, 0, 1, 0",
+        "4, 0, 0, 1",
+        "5, 0, 0, -1",
+        "*ELEMENT, TYPE=C3D4, ELSET=EALL",
+        "1, 1, 2, 3, 4",
+        "2, 1, 3, 2, 5",
+        "*NSET, NSET=X_MIN",
+        "1, 2, 3",
+    ]
+    model = cad_surface_model
+    cad = model.metadata["cad_geometry"]
+    candidate = next(item for item in cad["region_candidates"] if item["name"] == "z_max")
+    face_id = candidate["topology_ids"][0]
+    entity = next(item for item in cad["topology_entities"] if item["stable_id"] == face_id)
+    regions = {name: item["topology_ids"] for name, item in model.metadata["case_regions"].items()}
+    regions["y_traction"] = regions.pop("Y traction")
+    mesh = tmp_path / "interior.inp"
+    mesh.write_text(
+        "\n".join(
+            encode_boundary_map(
+                lines,
+                source_sha256=cad["source_sha256"],
+                topology_digest=cad["topology_digest"],
+                regions=regions,
+                faces={
+                    face_id: CADSurfaceMesh(
+                        part_id=candidate["part_ids"][0],
+                        cad_area_mm2=entity["measure"],
+                        triangles=[(1, 2, 3)],
+                    )
+                },
+            )
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="非外部面片"):
+        prepare_cad_static(model.model_copy(update={"mesh_file": mesh}))
+
+
+def test_cad_equilibrium_requires_matching_mesh_and_all_support_components(
+    cad_surface_model: ModelParams,
+) -> None:
+    boundary = prepare_cad_static(cad_surface_model)
+    reactions = {str(node): [50.0, 50.0, 50.0] for node, _ in boundary.constrained}
+    # 未约束分量特意包含无关值，CAD 评价只读取输入约束所指向的分量。
+    for node, dof in boundary.constrained:
+        reactions[str(node)][dof - 1] = 0.0
+    for dof, load in enumerate((60.0, 30.0, 8000.0), start=1):
+        node = next(
+            node for node, constrained_dof in boundary.constrained if constrained_dof == dof
+        )
+        reactions[str(node)][dof - 1] = -load
+    result = {
+        "success": True,
+        "nodes": {str(key): value for key, value in boundary.nodes.items()},
+        "fields": {"reaction_force": {"values": reactions, "source": "RF"}},
+    }
+    assert evaluate_reaction_balance(result, cad_surface_model).status == "unverified"
+    result["cad_mesh_sha256"] = boundary.mesh_sha256
+    assert evaluate_reaction_balance(result, cad_surface_model).status == "passed"
+    reactions.pop(next(iter(reactions)))
+    assert evaluate_reaction_balance(result, cad_surface_model).status == "unverified"
 
 
 @pytest.mark.real_solver

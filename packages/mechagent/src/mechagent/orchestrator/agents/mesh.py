@@ -6,21 +6,26 @@ import json
 import math
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
+
+from pydantic import ValidationError
 
 from mechagent.config import MechAgentConfig
+from mechagent.core.cad_mesh import is_cad_solid_model
 from mechagent.core.factory import create_mesher
 from mechagent.core.mesher import (
     MeshConfig,
+    MeshCurvePairMapping,
     MeshLocalSizeProvenance,
     MeshProvenance,
     MeshQualityGate,
     MeshResult,
 )
-from mechagent.core.models import ElementType, ModelParams
+from mechagent.core.models import ElementType, MeshSpec, ModelParams
+from mechagent.core.models.geometry import CAD_TETRAHEDRA, STRUCTURED_HEXAHEDRA
 from mechagent.evidence import sha256
 from mechagent.orchestrator.capabilities import get_capability
-from mechagent.orchestrator.llm_advisor import AgentLLMAdvisor
+from mechagent.orchestrator.llm_advisor import AgentLLMAdvisor, AgentLLMTrace
 from mechagent.orchestrator.llm_payload import advisory_payload
 from mechagent.orchestrator.models import MeshAgentOutput, TaskItem
 
@@ -73,6 +78,8 @@ class MeshAgent:
         self,
         model_params: ModelParams,
         task: TaskItem | None = None,
+        *,
+        mesher_name: str | None = None,
     ) -> MeshAgentOutput:
         """生成网格和 Mesh LLM 审计记录。
 
@@ -87,25 +94,26 @@ class MeshAgent:
             无。
         """
 
+        mesher_name = mesher_name or self._mesher_name(model_params, task)
+        model_for_mesh = model_params
+        if mesher_name == "gmsh-cad-inp" and model_params.mesh.element_type not in CAD_TETRAHEDRA:
+            # 以网格器实际支持的单元生成建议上下文，兼容只声明实体类型的案例。
+            model_for_mesh = model_params.model_copy(
+                update={
+                    "mesh": model_params.mesh.model_copy(update={"element_type": ElementType.C3D4})
+                }
+            )
         trace = self.advisor.complete(
             "MeshAgent",
             "根据结构化有限元模型生成网格策略建议",
-            advisory_payload(_mesh_strategy_context(model_params, task)),
+            lambda: advisory_payload(_mesh_strategy_context(model_for_mesh, task, mesher_name)),
             (
                 "只输出 JSON 对象，字段包括 seed_size、element_type、rationale。"
-                "seed_size 单位为 mm，必须是正数；element_type 必须匹配当前几何。"
+                "seed_size 单位为 mm，必须是正数；element_type 必须匹配几何和网格器。"
+                "局部尺寸、CAD 边配对和材料分区沿用案例声明。"
             ),
         )
-        model_for_mesh, trace = _apply_llm_mesh_strategy(model_params, trace)
-        mesher_name = self._mesher_name(model_for_mesh, task)
-        if mesher_name == "gmsh-cad-inp":
-            model_for_mesh = model_for_mesh.model_copy(
-                update={
-                    "mesh": model_for_mesh.mesh.model_copy(
-                        update={"element_type": ElementType.C3D4}
-                    )
-                }
-            )
+        model_for_mesh, trace = _apply_llm_mesh_strategy(model_for_mesh, trace, mesher_name)
         mesher = create_mesher(
             mesher_name,
             MeshConfig(
@@ -113,6 +121,7 @@ class MeshAgent:
                 seed_size=model_for_mesh.mesh.seed_size,
                 min_quality=self.config.mesher.min_quality,
                 healing=self.config.cad.healing,
+                cad_volume_optimization=self.config.mesher.cad_volume_optimization,
             ),
         )
         result = mesher.generate(model_for_mesh)
@@ -137,15 +146,7 @@ class MeshAgent:
             capability = get_capability(task.capability_id)
             if capability.mesher_name:
                 return capability.mesher_name
-        cad_geometry = model_params.metadata.get("cad_geometry")
-        if (
-            self.config.mesher.default == "calculix-inp"
-            and model_params.metadata.get("geometry_source") == "cad"
-            and isinstance(cad_geometry, dict)
-            and isinstance(cad_geometry.get("source_path"), str)
-            and cad_geometry.get("source_path")
-            and model_params.geometry.type.value == "solid"
-        ):
+        if self.config.mesher.default == "calculix-inp" and is_cad_solid_model(model_params):
             return "gmsh-cad-inp"
         return self.config.mesher.default
 
@@ -257,6 +258,12 @@ def _attach_provenance(
         if isinstance(value, dict):
             region_names.update(str(name) for name in value if str(name).strip())
     try:
+        curve_pairs = [
+            MeshCurvePairMapping.model_validate(item)
+            for item in result.metadata.get("translated_curve_pairs", [])
+        ]
+        if [item.spec for item in curve_pairs] != model_params.mesh.translated_curve_pairs:
+            raise ValueError("网格结果的 CAD 边配对与案例声明不一致。")
         provenance = MeshProvenance(
             case_id=model_params.case_id,
             geometry_type=model_params.geometry.type.value,
@@ -271,7 +278,9 @@ def _attach_provenance(
             topology_digest=_optional_text(result.metadata.get("topology_digest")),
             solid_count=_solid_count(result.metadata),
             part_ids=_part_ids(result.metadata),
-            connection_semantics=_connection_semantics(result.metadata),
+            connection_semantics=result.metadata.get("connection_semantics", "single_part"),
+            shared_face_ids=result.metadata.get("shared_face_ids", []),
+            translated_curve_pairs=curve_pairs,
             local_size_fields=[
                 MeshLocalSizeProvenance.model_validate(item)
                 for item in result.metadata.get("local_size_fields", [])
@@ -311,17 +320,6 @@ def _part_ids(metadata: dict[str, Any]) -> list[str]:
     return sorted({item for item in value if isinstance(item, str) and item.strip()})
 
 
-def _connection_semantics(
-    metadata: dict[str, Any],
-) -> Literal["single_part", "unconnected_parts"]:
-    value = metadata.get("connection_semantics")
-    if value == "unconnected_parts":
-        return "unconnected_parts"
-    if value == "single_part":
-        return "single_part"
-    return "single_part"
-
-
 def _quality_gate(
     quality: dict[str, float],
     threshold: float,
@@ -334,8 +332,11 @@ def _quality_gate(
     }
 
 
-def _mesh_strategy_context(model_params: ModelParams, task: TaskItem | None) -> dict[str, Any]:
+def _mesh_strategy_context(
+    model_params: ModelParams, task: TaskItem | None, mesher_name: str
+) -> dict[str, Any]:
     return {
+        "mesher": mesher_name,
         "task": task.model_dump(mode="json", exclude={"planner_llm_trace"}) if task else None,
         "model_params": model_params.model_dump(mode="json"),
         "current_mesh": model_params.mesh.model_dump(mode="json"),
@@ -349,8 +350,9 @@ def _mesh_strategy_context(model_params: ModelParams, task: TaskItem | None) -> 
 
 def _apply_llm_mesh_strategy(
     model_params: ModelParams,
-    trace: Any,
-) -> tuple[ModelParams, Any]:
+    trace: AgentLLMTrace,
+    mesher_name: str,
+) -> tuple[ModelParams, AgentLLMTrace]:
     if not trace.used or trace.error or not trace.response.strip():
         return model_params, trace
 
@@ -360,9 +362,13 @@ def _apply_llm_mesh_strategy(
             update={"error": "LLM 网格策略不是可解析的 JSON 对象。"}
         )
 
+    try:
+        seed_size = _strategy_seed_size(payload)
+        element_type = _strategy_element_type(payload)
+    except ValueError as exc:
+        return model_params, trace.model_copy(update={"error": str(exc)})
+
     errors: list[str] = []
-    seed_size = _strategy_seed_size(payload)
-    element_type = _strategy_element_type(payload)
     mesh_updates: dict[str, Any] = {}
 
     if seed_size is not None:
@@ -373,7 +379,7 @@ def _apply_llm_mesh_strategy(
             mesh_updates["seed_size"] = seed_size
 
     if element_type is not None:
-        element_error = _validate_element_type(element_type, model_params)
+        element_error = _validate_element_type(element_type, model_params, mesher_name)
         if element_error:
             errors.append(element_error)
         else:
@@ -384,8 +390,21 @@ def _apply_llm_mesh_strategy(
     if not mesh_updates:
         return model_params, trace
 
-    next_mesh = model_params.mesh.model_copy(update=mesh_updates)
-    return model_params.model_copy(update={"mesh": next_mesh}), trace
+    try:
+        # 全局尺寸的候选值必须与显式局部场兼容，继续校验 CAD 与单元类型的组合。
+        next_mesh = MeshSpec.model_validate(dict(model_params.mesh) | mesh_updates)
+        updated = ModelParams.model_validate(dict(model_params) | {"mesh": next_mesh})
+    except ValidationError as exc:
+        validation_errors = exc.errors(
+            include_url=False, include_context=False, include_input=False
+        )
+        detail = "；".join(
+            error["msg"].removeprefix("Value error, ") for error in validation_errors
+        )
+        return model_params, trace.model_copy(
+            update={"error": f"LLM 网格策略不满足案例约束：{detail}"}
+        )
+    return updated, trace
 
 
 def _parse_json_object(response: str) -> dict[str, Any]:
@@ -411,11 +430,12 @@ def _strategy_seed_size(payload: dict[str, Any]) -> float | None:
         value = payload.get(key)
         if value is None:
             continue
+        if isinstance(value, bool):
+            raise ValueError("LLM 网格尺寸必须是数值。")
         try:
-            seed = float(value)
-        except (TypeError, ValueError):
-            return None
-        return seed
+            return float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("LLM 网格尺寸必须是数值。") from exc
     mesh = payload.get("mesh")
     if isinstance(mesh, dict):
         return _strategy_seed_size(mesh)
@@ -423,9 +443,12 @@ def _strategy_seed_size(payload: dict[str, Any]) -> float | None:
 
 
 def _strategy_element_type(payload: dict[str, Any]) -> str | None:
-    value = payload.get("element_type") or payload.get("element")
-    if isinstance(value, str) and value.strip():
-        return value.strip().upper()
+    for key in ("element_type", "element"):
+        value = payload.get(key)
+        if value is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("LLM 单元类型必须是非空字符串。")
+            return value.strip().upper()
     mesh = payload.get("mesh")
     if isinstance(mesh, dict):
         return _strategy_element_type(mesh)
@@ -442,11 +465,13 @@ def _validate_seed_size(seed_size: float, current_seed_size: float) -> str:
     return ""
 
 
-def _validate_element_type(element_type: str, model_params: ModelParams) -> str:
+def _validate_element_type(element_type: str, model_params: ModelParams, mesher_name: str) -> str:
     try:
         parsed = ElementType(element_type)
     except ValueError:
         return f"LLM 单元类型 {element_type} 不在支持集合内。"
+    if mesher_name == "gmsh-cad-inp":
+        return "" if parsed in CAD_TETRAHEDRA else "网格器 gmsh-cad-inp 接受 C3D4 或 C3D10。"
     allowed = _allowed_element_types(model_params.geometry.type)
     if parsed not in allowed:
         allowed_text = "、".join(
@@ -459,10 +484,10 @@ def _validate_element_type(element_type: str, model_params: ModelParams) -> str:
     return ""
 
 
-def _allowed_element_types(geometry_type: object) -> set[ElementType]:
+def _allowed_element_types(geometry_type: object) -> frozenset[ElementType]:
     mapping = {
-        "beam": {ElementType.B31},
-        "plate": {ElementType.S4},
-        "solid": {ElementType.C3D8R},
+        "beam": frozenset({ElementType.B31}),
+        "plate": frozenset({ElementType.S4}),
+        "solid": STRUCTURED_HEXAHEDRA,
     }
-    return mapping.get(str(getattr(geometry_type, "value", geometry_type)), set(ElementType))
+    return mapping.get(str(getattr(geometry_type, "value", geometry_type)), frozenset(ElementType))

@@ -16,7 +16,7 @@ export function initialRequestFromUrl() {
   return requestValue?.trim() || DEFAULT_REQUEST;
 }
 
-export function initialParameterCompletionFromUrl() {
+export function initialLlmAgentsFromUrl() {
   if (typeof window === "undefined") {
     return false;
   }
@@ -105,5 +105,14 @@ export function removeAutoRunQuery() {
     return;
   }
   url.searchParams.delete(AUTO_RUN_QUERY_KEY);
+  window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+/** 认证工作台不从地址栏接收工程请求，也不触发链接中的自动运行。 */
+export function clearWorkspaceQuery() {
+  const url = new URL(window.location.href);
+  const keys = [REQUEST_QUERY_KEY, LLM_QUERY_KEY, AUTO_RUN_QUERY_KEY];
+  if (!keys.some((key) => url.searchParams.has(key))) return;
+  keys.forEach((key) => url.searchParams.delete(key));
   window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
 }

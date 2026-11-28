@@ -15,6 +15,8 @@ from mechagent.examples import (
     example_payloads,
     showcase_example,
 )
+from mechagent.orchestrator.cad_case import CADCaseInput, CADPreview
+from mechagent.orchestrator.structured_case import StructuredCaseInput
 
 try:
     __version__ = version("mechagent")
@@ -27,6 +29,9 @@ __all__ = [
     "MechAgentResult",
     "StudioClient",
     "StudioClientError",
+    "StructuredCaseInput",
+    "CADCaseInput",
+    "CADPreview",
     "DEFAULT_SHOWCASE_EXAMPLE_ID",
     "SimulationExample",
     "all_examples",

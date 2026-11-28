@@ -36,7 +36,13 @@ from mechagent.core.validation import (  # noqa: E402
     tc04_model_params,
     tc05_model_params,
 )
-from mechagent.evidence import runtime_provenance, stable_artifact_records  # noqa: E402
+from mechagent.evidence import (  # noqa: E402
+    atomic_json,
+    prepare_run_directory,
+    runtime_provenance,
+    stable_artifact_records,
+)
+from mechagent.redaction import redact_sensitive_text  # noqa: E402
 
 __all__ = ["ComparisonTolerance"]
 
@@ -93,6 +99,12 @@ def main(argv: list[str] | None = None) -> int:
     ):
         parser.error("误差阈值必须是非负数。")
 
+    if args.timeout < 1:
+        parser.error("求解超时必须为正整数秒。")
+    try:
+        prepare_run_directory(args.output_dir)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     case_ids = list(dict.fromkeys(args.case_id or ["TC-01"]))
     rows: list[dict[str, object]] = []
     for case_id in case_ids:
@@ -109,14 +121,23 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             )
         )
-    args.output_dir.mkdir(parents=True, exist_ok=True)
     output = args.output_dir / "comparison.json"
-    output.write_text(
-        json.dumps({"cases": rows}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    atomic_json(output, {"cases": rows})
+    versions: dict[str, set[str]] = {"calculix": set(), "abaqus": set()}
+    for row in rows:
+        observed = row.get("solver_versions")
+        if isinstance(observed, dict):
+            for name in versions:
+                value = observed.get(name)
+                if isinstance(value, str):
+                    versions[name].add(value)
+    status = "passed" if all(row["status"] == "passed" for row in rows) else "failed"
+    if any(len(values) > 1 for values in versions.values()):
+        status = "failed"
     manifest = {
         "schema_version": 1,
-        "status": "passed" if all(row["status"] == "passed" for row in rows) else "failed",
+        "status": status,
+        "solver_versions": {name: sorted(values) for name, values in versions.items()},
         "case_ids": case_ids,
         "comparison": output.name,
         "tolerance": {
@@ -126,15 +147,20 @@ def main(argv: list[str] | None = None) -> int:
             "mapped_absolute": args.absolute,
         },
         "provenance": runtime_provenance(
-            tool_commands={"calculix": args.calculix, "abaqus": args.abaqus}
+            tool_commands={"calculix": args.calculix, "abaqus": args.abaqus},
+            tool_versions={
+                name: next(iter(values)) for name, values in versions.items() if len(values) == 1
+            },
         ),
     }
     manifest["artifacts"] = stable_artifact_records(args.output_dir)
-    (args.output_dir / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    atomic_json(args.output_dir / "manifest.json", manifest)
+    print(
+        json.dumps(
+            {"status": status, "output": str(output), "case_ids": case_ids}, ensure_ascii=False
+        )
     )
-    print(json.dumps({"output": str(output), "cases": rows}, ensure_ascii=False, indent=2))
-    return 0 if all(row["status"] == "passed" for row in rows) else 1
+    return 0 if status == "passed" else 1
 
 
 def _run_case(
@@ -158,8 +184,9 @@ def _run_case(
     case_dir = output_dir / case_id
     left_dir = case_dir / "calculix"
     right_dir = case_dir / "abaqus"
-    left_dir.mkdir(parents=True, exist_ok=True)
-    right_dir.mkdir(parents=True, exist_ok=True)
+    left_dir.mkdir(parents=True)
+    right_dir.mkdir()
+    atomic_json(case_dir / "case.json", case_payload)
     left: dict[str, object]
     right: dict[str, object]
     try:
@@ -167,19 +194,13 @@ def _run_case(
             SolverConfig(solver_path=calculix, work_dir=left_dir, timeout=timeout)
         ).run_case(case)
     except Exception as exc:  # noqa: BLE001 - 命令行证据必须保留后端失败原因
-        left = {"success": False, "error": str(exc)}
+        left = {"success": False, "error": redact_sensitive_text(str(exc))}
     try:
         right = AbaqusAdapter(
             SolverConfig(solver_path=abaqus, work_dir=right_dir, timeout=timeout)
         ).run_case(case)
     except Exception as exc:  # noqa: BLE001 - 命令行证据必须保留后端失败原因
-        right = {"success": False, "error": str(exc)}
-    (left_dir / "result.json").write_text(
-        json.dumps(left, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8"
-    )
-    (right_dir / "result.json").write_text(
-        json.dumps(right, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8"
-    )
+        right = {"success": False, "error": redact_sensitive_text(str(exc))}
     if not bool(left.get("success")) or not bool(right.get("success")):
         comparison: dict[str, object] = {
             "status": "failed",
@@ -214,12 +235,6 @@ def _run_case(
             right,
             elastic_modulus=case.model.material.E,
             poisson_ratio=case.model.material.nu,
-        )
-        (left_dir / "result.json").write_text(
-            json.dumps(left, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8"
-        )
-        (right_dir / "result.json").write_text(
-            json.dumps(right, ensure_ascii=False, indent=2, default=str) + "\n", encoding="utf-8"
         )
         semantic_comparison = compare_backend_results(
             left,
@@ -291,8 +306,14 @@ def _run_case(
                 "abaqus": right_equilibrium.model_dump(mode="json"),
             },
         }
+    atomic_json(left_dir / "result.json", left)
+    atomic_json(right_dir / "result.json", right)
     return {
         "case_id": case_id,
+        "solver_versions": {
+            "calculix": left.get("solver_version"),
+            "abaqus": right.get("solver_version"),
+        },
         "case_digest": case_digest,
         "physical_case_digest": physical_case_digest,
         "case": case_payload,

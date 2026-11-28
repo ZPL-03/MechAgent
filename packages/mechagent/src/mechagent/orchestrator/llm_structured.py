@@ -8,8 +8,6 @@ import re
 from collections.abc import Callable
 from typing import Any, Optional
 
-from pydantic import ValidationError
-
 from mechagent.core.models import BCType, GeometryType, LoadType, MaterialType, ModelParams
 from mechagent.orchestrator.capabilities import SimulationCapability
 from mechagent.orchestrator.intent import SimulationIntent
@@ -161,12 +159,11 @@ def parse_llm_model_params(
             msg = "ModelParams JSON 必须是对象。"
             raise ValueError(msg)
         params = ModelParams.model_validate(_coerce_model_params_payload(payload))
-    except (ValueError, ValidationError) as exc:
+        if normalizer is not None:
+            return normalizer(params, request), trace
+        return _normalize_llm_model_params_metadata(params, request), trace
+    except ValueError as exc:
         return None, _trace_with_error(trace, f"LLM 结构化参数无法解析: {exc}")
-
-    if normalizer is not None:
-        return normalizer(params, request), trace
-    return _normalize_llm_model_params_metadata(params, request), trace
 
 
 def _normalize_llm_model_params_metadata(params: ModelParams, request: str) -> ModelParams:

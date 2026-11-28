@@ -212,10 +212,10 @@ def axial_bar_end_displacement(
     area_mm2: float,
     elastic_modulus_mpa: float,
 ) -> float:
-    """计算等截面杆件轴向端部位移。
+    """计算等截面杆件轴向端部位移的绝对值。
 
     Args:
-        axial_load_n: 轴向合力，单位为 N。
+        axial_load_n: 有限轴向合力，单位为 N，允许零载荷。
         length_mm: 轴向长度，单位为 mm。
         area_mm2: 截面积，单位为 mm^2。
         elastic_modulus_mpa: 弹性模量，单位为 MPa。
@@ -224,15 +224,16 @@ def axial_bar_end_displacement(
         float: 轴向端部位移，单位为 mm。
 
     Raises:
-        ValueError: 当任一参数非正时抛出。
+        ValueError: 载荷非有限，或长度、截面积、弹性模量不是有限正数。
 
     Example:
         >>> round(axial_bar_end_displacement(4000, 200, 400, 210000), 8)
         0.00952381
     """
 
+    if not all(map(math.isfinite, (axial_load_n, length_mm, area_mm2, elastic_modulus_mpa))):
+        raise ValueError("轴向位移参考解需要有限的载荷、长度、截面积和弹性模量。")
     _ensure_positive(
-        axial_load_n=abs(axial_load_n),
         length_mm=length_mm,
         area_mm2=area_mm2,
         elastic_modulus_mpa=elastic_modulus_mpa,

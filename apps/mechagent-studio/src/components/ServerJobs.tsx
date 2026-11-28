@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import { useI18n } from "../i18n/LocaleProvider";
-import { fetchEvidence, fetchJob, fetchJobs, retryJob } from "../lib/api";
+import type { StudioApi } from "../lib/api";
 import { isActiveJob, jobStatusLabel } from "../lib/job";
 import type { StudioJobResponse } from "../types";
 
-export function ServerJobs({ running, onOpen }: {
-  running: boolean; onOpen: (job: StudioJobResponse) => void;
+export function ServerJobs({ api, running, canSubmit, onOpen }: {
+  api: StudioApi; running: boolean; canSubmit: boolean; onOpen: (job: StudioJobResponse) => void;
 }) {
   const { t } = useI18n();
   const [jobs, setJobs] = useState<StudioJobResponse[]>([]);
@@ -20,14 +20,14 @@ export function ServerJobs({ running, onOpen }: {
     finally { setBusy(false); }
   }
   async function refresh() {
-    const page = await fetchJobs();
+    const page = await api.fetchJobs();
     setJobs(page.jobs);
     setNextCursor(page.pagination.next_cursor);
     setHasMore(page.pagination.has_more);
   }
   async function loadMore() {
     if (!nextCursor) return;
-    const page = await fetchJobs(nextCursor);
+    const page = await api.fetchJobs(nextCursor);
     setJobs(current => [...current, ...page.jobs]);
     setNextCursor(page.pagination.next_cursor);
     setHasMore(page.pagination.has_more);
@@ -39,22 +39,36 @@ export function ServerJobs({ running, onOpen }: {
       <button type="button" className="secondary-action" disabled={busy}
         onClick={() => void action(refresh)}>{t("刷新")}</button>
     </div>
-    <p className="server-jobs-help">{t("显示最近作业；完整记录保存在本机数据库。")}</p>
+    <details className="job-lookup">
+      <summary>{t("按作业标识打开")}</summary>
+      <form onSubmit={(event) => {
+        event.preventDefault();
+        const id = String(new FormData(event.currentTarget).get("job_id") ?? "").trim();
+        if (id) void action(async () => onOpen(await api.fetchJob(id)));
+      }}>
+        <label htmlFor="lookup-job-id">{t("作业标识")}</label>
+        <div className="job-lookup-fields">
+          <input type="text" id="lookup-job-id" name="job_id" maxLength={128}
+            autoComplete="off" spellCheck={false} required disabled={running || busy} />
+          <button type="submit" className="secondary-action" disabled={running || busy}>{t("打开作业")}</button>
+        </div>
+      </form>
+    </details>
     {message && <p className="preflight-error" role="status">{t(message)}</p>}
     {jobs.map(job => <div className="server-job" key={job.job_id}>
       <button type="button" className="history-item" disabled={running || busy}
-        onClick={() => void action(async () => onOpen(await fetchJob(job.job_id)))}>
+        onClick={() => void action(async () => onOpen(await api.fetchJob(job.job_id)))}>
         <strong>{job.job_id.slice(0, 8)} · {t(jobStatusLabel(job.status))}</strong>
         <small>{job.request}</small>
       </button>
       {!isActiveJob(job) && <div className="server-job-actions">
-        <button type="button" className="secondary-action" disabled={running || busy}
-          onClick={() => void action(async () => { onOpen(await retryJob(job.job_id)); await refresh(); })}>
+        {canSubmit && <button type="button" className="secondary-action" disabled={running || busy}
+          onClick={() => void action(async () => { onOpen(await api.retryJob(job.job_id)); await refresh(); })}>
           {t("重试")}
-        </button>
+        </button>}
         <button type="button" className="secondary-action" disabled={busy}
           onClick={() => void action(async () => {
-            const evidence = await fetchEvidence(job.job_id);
+            const evidence = await api.fetchEvidence(job.job_id);
             setMessage(evidence.valid ? "证据文件完整性通过。" : `证据校验失败：${evidence.errors.join("; ")}`);
           })}>{t("校验证据")}</button>
       </div>}

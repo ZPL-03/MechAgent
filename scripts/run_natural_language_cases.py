@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sys
 from argparse import ArgumentParser
+from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -15,29 +17,16 @@ for src in (str(ROOT), str(CORE_SRC), str(APP_SRC)):
     if src not in sys.path:
         sys.path.insert(0, src)
 
-from scripts.natural_language_cases import STATIC_LANGUAGE_CASES  # noqa: E402
+from scripts.natural_language_cases import STATIC_LANGUAGE_CASES, StaticLanguageCase  # noqa: E402
 
 from mechagent import MechAgent  # noqa: E402
+from mechagent.app import MechAgentResult  # noqa: E402
 from mechagent.config import OrchestratorSettings, OutputSettings  # noqa: E402
-from mechagent.evidence import write_manifest  # noqa: E402
+from mechagent.evidence import prepare_run_directory, write_manifest  # noqa: E402
 
 
 def main(argv: list[str] | None = None) -> int:
-    """执行全部自然语言静力案例。
-
-    Args:
-        argv: 命令行参数。
-
-    Returns:
-        int: 全部通过返回 0，否则返回 1。
-
-    Raises:
-        RuntimeError: 当求解流程异常失败时抛出。
-
-    Example:
-        >>> isinstance(main(), int)
-        True
-    """
+    """运行选定案例，输出求解、参考解和反力三类验收证据。"""
 
     parser = ArgumentParser(description="运行独立自然语言静力验证案例。")
     parser.add_argument(
@@ -52,13 +41,20 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="案例输出目录，默认使用配置输出目录下的 natural_language_cases。",
     )
+    parser.add_argument(
+        "--case",
+        action="append",
+        choices=[case.case_id for case in STATIC_LANGUAGE_CASES],
+        help="只执行指定案例；可以重复使用。",
+    )
     args = parser.parse_args(argv)
 
     base_config = MechAgent.from_config(args.config).config
     output_dir = args.output_dir or base_config.output.output_dir / "natural_language_cases"
-    if output_dir.exists() and any(output_dir.iterdir()):
-        parser.error(f"输出目录必须为空: {output_dir}")
-    output_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        prepare_run_directory(output_dir)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     config = base_config.model_copy(
         update={
             "orchestrator": OrchestratorSettings(mode="dag", use_llm_agents=False),
@@ -68,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
     agent = MechAgent(config)
     rows: list[dict[str, Any]] = []
     for case in STATIC_LANGUAGE_CASES:
+        if args.case and case.case_id not in args.case:
+            continue
         try:
             rows.append(_evaluate_case(case, agent.run(case.request)))
         except Exception as exc:  # noqa: BLE001 - 保留每个案例的根因并继续验证其余案例
@@ -87,9 +85,12 @@ def main(argv: list[str] | None = None) -> int:
                     "relative_error": None,
                     "tolerance": None,
                     "solver_success": False,
-                    "verification_status": "failed",
+                    "verification_status": "unverified",
+                    "reference_required": case.reference_required,
                     "reference_checked": False,
-                    "reference_passed": False,
+                    "reference_passed": None,
+                    "equilibrium": None,
+                    "case_verification_status": "failed",
                     "passed": False,
                     "report_path": None,
                     "error": str(exc),
@@ -104,6 +105,11 @@ def main(argv: list[str] | None = None) -> int:
         details={
             "case_count": len(rows),
             "passed_count": sum(bool(row["passed"]) for row in rows),
+            "solver_success_count": sum(row["solver_success"] for row in rows),
+            "reference_status_counts": _counts(row["verification_status"] for row in rows),
+            "equilibrium_status_counts": _counts(
+                (row["equilibrium"] or {}).get("status", "unverified") for row in rows
+            ),
             "results_path": results_path.name,
         },
         config_paths={"config": args.config},
@@ -119,7 +125,12 @@ def main(argv: list[str] | None = None) -> int:
     return 0 if status == "passed" else 1
 
 
-def _evaluate_case(case: Any, result: Any) -> dict[str, Any]:
+def _counts(statuses: Iterable[str]) -> dict[str, int]:
+    counts = Counter(statuses)
+    return {status: counts[status] for status in ("passed", "failed", "unverified")}
+
+
+def _evaluate_case(case: StaticLanguageCase, result: MechAgentResult) -> dict[str, Any]:
     task = result.summary["tasks"][0]
     model_params = task.get("model_params") or {}
     geometry = model_params.get("geometry") or {}
@@ -133,14 +144,29 @@ def _evaluate_case(case: Any, result: Any) -> dict[str, Any]:
         and actual_geometry_type == case.geometry_type
         and actual_load_type == case.load_type
     )
-    solver_success = bool(solver_result.get("success", solver_result.get("passed", False)))
+    solver_success = solver_result.get("success") is True
     reference = solver_result.get("reference")
-    verification_status = str(solver_result.get("verification_status", "unverified"))
-    reference_checked = reference is not None or verification_status == "passed"
-    reference_passed = bool(solver_result.get("passed", False)) if reference_checked else None
-    case_passed = parsed_ok and solver_success
-    if reference_checked:
-        case_passed = case_passed and bool(reference_passed)
+    verification_status = (
+        solver_result.get("verification_status", "unverified") if solver_success else "unverified"
+    )
+    reference_checked = reference is not None
+    reference_passed = verification_status == "passed" if reference_checked else None
+    equilibrium = solver_result.get("equilibrium") if solver_success else None
+    # 脚本验收要求每个载荷案例通过反力平衡；无解析参考的开孔案例仍保留未验证状态。
+    case_passed = (
+        parsed_ok
+        and solver_success
+        and isinstance(equilibrium, dict)
+        and equilibrium.get("status") == "passed"
+        and (
+            reference_passed is True
+            or (
+                not case.reference_required
+                and not reference_checked
+                and verification_status == "unverified"
+            )
+        )
+    )
     return {
         "case_id": case.case_id,
         "expected_model_case_id": case.model_case_id,
@@ -157,8 +183,12 @@ def _evaluate_case(case: Any, result: Any) -> dict[str, Any]:
         "tolerance": solver_result.get("tolerance"),
         "solver_success": solver_success,
         "verification_status": verification_status,
+        "reference_required": case.reference_required,
         "reference_checked": reference_checked,
         "reference_passed": reference_passed,
+        "reference_reason": solver_result.get("reference_reason"),
+        "equilibrium": equilibrium,
+        "case_verification_status": solver_result.get("case_verification_status"),
         "passed": case_passed,
         "report_path": result.summary.get("report_path"),
     }

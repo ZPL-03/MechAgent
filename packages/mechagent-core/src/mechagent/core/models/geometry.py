@@ -38,6 +38,7 @@ class LoadType(str, Enum):
     FORCE = "force"
     LINE_LOAD = "line_load"
     PRESSURE = "pressure"
+    NORMAL_PRESSURE = "normal_pressure"
     DISPLACEMENT = "displacement"
     MOMENT = "moment"
     TEMPERATURE = "temperature"
@@ -60,8 +61,14 @@ class ElementType(str, Enum):
     S4 = "S4"
     S4R = "S4R"
     C3D4 = "C3D4"
+    C3D10 = "C3D10"
+    C3D8 = "C3D8"
     C3D8R = "C3D8R"
     CPS4 = "CPS4"
+
+
+CAD_TETRAHEDRA = frozenset({ElementType.C3D4, ElementType.C3D10})
+STRUCTURED_HEXAHEDRA = frozenset({ElementType.C3D8, ElementType.C3D8R})
 
 
 class AnalysisType(str, Enum):

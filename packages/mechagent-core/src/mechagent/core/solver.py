@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -13,7 +13,58 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mechagent.core.defaults import DEFAULT_CALCULIX_PATH
 from mechagent.core.exceptions import SolverError
-from mechagent.core.models import ModelParams, SimulationCase
+from mechagent.core.models import AnalysisType, LoadStepSpec, ModelParams, SimulationCase
+from mechagent.core.paths import file_sha256
+
+MAX_FIXED_STATIC_INCREMENTS = 100
+
+
+def validate_linear_static_schedule(
+    steps: Sequence[LoadStepSpec], *, supports_fixed_increments: bool
+) -> None:
+    """输入模型、作业预检和适配器共用的线弹性静力时间边界。"""
+
+    if not steps:
+        raise ValueError("案例至少需要一个分析步。")
+    if any(step.analysis is not AnalysisType.STATIC or step.nlgeom for step in steps):
+        raise ValueError("分析步必须使用线弹性静力。")
+    if not supports_fixed_increments and any(step.increments != 1 for step in steps):
+        raise ValueError("CalculiX 线弹性静力每步只支持单个求解增量。")
+    total = 0.0
+    for step in steps:
+        if step.increments > MAX_FIXED_STATIC_INCREMENTS:
+            raise ValueError(f"每步最多支持 {MAX_FIXED_STATIC_INCREMENTS} 个固定增量。")
+        end = total + step.duration
+        if (
+            not math.isfinite(end)
+            or end <= total
+            or total + step.duration / step.increments <= total
+        ):
+            raise ValueError("累计分析时间必须有限且严格递增。")
+        total = end
+
+
+def compile_case_steps(
+    case: SimulationCase,
+    steps: Sequence[LoadStepSpec],
+    render: Callable[[ModelParams], str],
+) -> tuple[str, list[str], str | None]:
+    """编译各步并固定共同的网格、材料及边界定义。"""
+
+    mesh_file = case.model.mesh_file
+    try:
+        mesh_sha256 = file_sha256(mesh_file) if mesh_file is not None else None
+        decks = [render(case.to_step_model_params(step.step_id)) for step in steps]
+        if mesh_file is not None and file_sha256(mesh_file) != mesh_sha256:
+            raise SolverError("编译期间输入网格内容发生变化。")
+    except OSError as exc:
+        raise SolverError(f"无法读取求解输入：{exc}") from exc
+    # 步间只允许载荷等步内卡片变化；前导定义变化时不能用首步数据代替。
+    parts = [deck.partition("*STEP") for deck in decks]
+    prefix = parts[0][0]
+    if any(header != prefix or not marker for header, marker, _ in parts):
+        raise SolverError("分析步缺少 *STEP，或各步的网格、材料及边界定义不一致。")
+    return prefix, [marker + section for _, marker, section in parts], mesh_sha256
 
 
 class SolverConfig(BaseModel):
@@ -110,19 +161,11 @@ def collect_solver_artifacts(root: Path, paths: list[Path]) -> list[SolverArtifa
             SolverArtifact(
                 path=relative,
                 size=resolved.stat().st_size,
-                sha256=_sha256_file(resolved),
+                sha256=file_sha256(resolved),
             )
         )
         seen.add(relative)
     return records
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def enrich_solver_result(result: SolverResult, input_file: Path) -> SolverResult:
@@ -132,7 +175,7 @@ def enrich_solver_result(result: SolverResult, input_file: Path) -> SolverResult
         return result
     return result.model_copy(
         update={
-            "input_sha256": _sha256_file(input_file) if input_file.is_file() else None,
+            "input_sha256": file_sha256(input_file) if input_file.is_file() else None,
             "artifacts": collect_solver_artifacts(
                 input_file.parent, [input_file, *result.output_files]
             ),

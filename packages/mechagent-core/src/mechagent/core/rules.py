@@ -15,6 +15,7 @@ from mechagent.core.models import (
     MaterialType,
     ModelParams,
 )
+from mechagent.core.models.geometry import STRUCTURED_HEXAHEDRA
 
 
 @dataclass(frozen=True)
@@ -543,12 +544,12 @@ def _check_solid_contract(
     violations: list[RuleViolation],
 ) -> None:
     _check_required_dimensions(model_params, ("length", "width", "height"), violations)
-    if model_params.mesh.element_type is not ElementType.C3D8R:
+    if model_params.mesh.element_type not in STRUCTURED_HEXAHEDRA:
         violations.append(
             RuleViolation(
                 field="mesh.element_type",
                 value=0.0,
-                message="实体静力执行路径使用 C3D8R 单元。",
+                message="规则矩形实体静力使用 C3D8 或 C3D8R 单元。",
             )
         )
     if not _has_bc(

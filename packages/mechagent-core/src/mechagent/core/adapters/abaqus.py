@@ -1,7 +1,7 @@
 """Abaqus/Standard 求解器适配器。
 
 适配器使用与 CalculiX 相同的显式结构输入模型，调用本机 Abaqus launcher，
-并通过 Abaqus Python 解释器读取 ODB 的节点结果场。Abaqus 不可用、许可证
+并通过 Abaqus Python 解释器读取 ODB 的节点、单元和积分点结果场。Abaqus 不可用、许可证
 不可用、ODB 缺失或场量提取失败都会返回失败结果，不降级为 CalculiX。
 """
 
@@ -9,15 +9,17 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any, Optional
 
-from mechagent.core.cad import is_multi_solid_cad_metadata
+from mechagent.core.cad_mesh import cad_input_mesh_digest, is_cad_solid_model
 from mechagent.core.exceptions import SolverError
 from mechagent.core.executor import (
     AbstractJobExecutor,
@@ -26,19 +28,38 @@ from mechagent.core.executor import (
     JobStatus,
     LocalCommandExecutor,
 )
+from mechagent.core.integration_points import GLOBAL_CARTESIAN, POINT_COORDINATES
 from mechagent.core.license_queue import FileLicenseQueue, LicenseQueueError
-from mechagent.core.models import AnalysisType, GeometryType, ModelParams, SimulationCase
+from mechagent.core.models import (
+    AnalysisType,
+    GeometryType,
+    LoadStepSpec,
+    ModelParams,
+    SimulationCase,
+)
 from mechagent.core.paths import safe_file_stem
 from mechagent.core.results import attach_case_result_fields, attach_mapped_result_fields
 from mechagent.core.solver import (
     AbstractSolver,
     SolverConfig,
     SolverResult,
+    compile_case_steps,
     enrich_solver_result,
     solver_result_provenance,
+    validate_linear_static_schedule,
 )
 
-from .calculix import _beam_static_inp, _plate_static_inp, _solid_static_inp
+from .calculix import (
+    _beam_static_inp,
+    _ensure_supported_material,
+    _parse_nodes,
+    _plate_static_inp,
+    _solid_static_inp,
+    _tetrahedral_mesh_type,
+)
+
+# ODB 帧时间的单精度舍入不改变分析步身份。
+ODB_TIME_RTOL = 2e-7
 
 
 @dataclass(frozen=True)
@@ -85,6 +106,7 @@ def _canonicalize_fields(fields: dict[str, Any]) -> dict[str, Any]:
         "E": "strain",
         "EVOL": "volume",
         "SENER": "strain_energy_density",
+        "COORD": POINT_COORDINATES,
         "RF": "reaction_force",
         "ENER": "energy",
         "ELSE": "energy",
@@ -118,25 +140,12 @@ class AbaqusAdapter(AbstractSolver):
         )
 
     def generate_input(self, model_params: ModelParams) -> Path:
-        if model_params.analysis.type is not AnalysisType.STATIC:
-            raise SolverError("AbaqusAdapter 当前只支持线性静力分析。")
-        if model_params.analysis.nlgeom:
-            raise SolverError("AbaqusAdapter 当前只支持 nlgeom=False。")
-        if model_params.geometry.type is GeometryType.BEAM:
-            content = _beam_static_inp(model_params, model_params.mesh_file)
-        elif model_params.geometry.type is GeometryType.PLATE:
-            content = _plate_static_inp(model_params, model_params.mesh_file)
-        elif model_params.geometry.type is GeometryType.SOLID:
-            if is_multi_solid_cad_metadata(model_params.metadata):
-                raise SolverError(
-                    "CAD 多实体模型缺少连接或接触契约，当前求解器只接受单实体 CAD 求解。"
-                )
-            content = _solid_static_inp(model_params, model_params.mesh_file)
-        else:
-            raise SolverError(
-                f"AbaqusAdapter 不支持 {model_params.geometry.type.value} 几何输入生成。"
-            )
-        content = _configure_abaqus_step(content, "step-1", increments=1)
+        source = self._input_content(model_params)
+        content = _configure_abaqus_step(
+            source,
+            LoadStepSpec(),
+            capture_points=_tetrahedral_mesh_type(source.splitlines()) is not None,
+        )
         case_id = safe_file_stem(model_params.case_id, "RUN_abaqus")
         path = self.config.work_dir / f"{case_id}.inp"
         path.write_text(content, encoding="utf-8")
@@ -241,6 +250,9 @@ class AbaqusAdapter(AbstractSolver):
                             "step_name": step.get("name"),
                             "frame_index": frame.get("frame_index"),
                             "frame_role": frame.get("frame_role"),
+                            **(
+                                {"total_time": frame["total_time"]} if "total_time" in frame else {}
+                            ),
                             **_canonicalize_fields(frame["fields"]),
                         }
                     )
@@ -255,28 +267,40 @@ class AbaqusAdapter(AbstractSolver):
             "steps": steps,
             **result.summary,
         }
+        input_file = next(
+            (path for path in result.output_files if path.suffix.lower() == ".inp"), None
+        )
+        if input_file is not None:
+            mesh_nodes = _parse_nodes(input_file.read_text(encoding="utf-8").splitlines())
+            if mesh_nodes:
+                extracted["mesh_nodes"] = {
+                    str(label): list(point) for label, point in sorted(mesh_nodes.items())
+                }
+        if cad_mesh_digest := cad_input_mesh_digest(input_file):
+            extracted["cad_mesh_sha256"] = cad_mesh_digest
+        if version := _abaqus_solver_version(result.output_files):
+            extracted["solver_version"] = version
         if isinstance(fields.get("nodes"), dict):
             extracted["nodes"] = fields["nodes"]
         if isinstance(fields.get("elements"), dict):
             extracted["elements"] = fields["elements"]
-        if isinstance(fields.get("element_centroids"), dict):
-            extracted["element_centroids"] = fields["element_centroids"]
+        for key in ("element_centroids", "element_types"):
+            if isinstance(fields.get(key), dict):
+                extracted[key] = fields[key]
         return extracted
 
     def run_case(self, case: SimulationCase) -> dict[str, Any]:
         case.ensure_execution_ready()
-        if any(step.analysis is not AnalysisType.STATIC or step.nlgeom for step in case.load_steps):
-            raise SolverError("Abaqus 多步执行当前只支持线性静力分析。")
-        if not case.load_steps:
-            raise SolverError("案例至少需要一个分析步。")
-        contents = [
-            self._input_content(case.to_step_model_params(step.step_id)) for step in case.load_steps
-        ]
-        prefix = contents[0].split("*STEP", 1)[0]
-        sections = ["*STEP" + content.split("*STEP", 1)[1] for content in contents]
+        steps = sorted(case.load_steps, key=lambda step: step.sequence)
+        try:
+            validate_linear_static_schedule(steps, supports_fixed_increments=True)
+        except ValueError as exc:
+            raise SolverError(str(exc)) from exc
+        prefix, sections, mesh_sha256 = compile_case_steps(case, steps, self._input_content)
+        capture_points = _tetrahedral_mesh_type(prefix.splitlines()) is not None
         sections = [
-            _configure_abaqus_step(section, step.step_id, step.increments)
-            for section, step in zip(sections, case.load_steps, strict=True)
+            _configure_abaqus_step(section, step, capture_points=capture_points)
+            for section, step in zip(sections, steps, strict=True)
         ]
         case_id = safe_file_stem(case.case_id or case.model.case_id, "RUN_abaqus")
         input_file = self.config.work_dir / f"{case_id}.inp"
@@ -284,23 +308,23 @@ class AbaqusAdapter(AbstractSolver):
         result = self.solve(input_file)
         result = enrich_solver_result(result, input_file)
         extracted = self.extract_results(result)
-        extracted = attach_case_result_fields(extracted, case)
+        extracted = attach_case_result_fields(
+            extracted, case, input_mesh_sha256=mesh_sha256, output_schedule_time_rtol=ODB_TIME_RTOL
+        )
         extracted = attach_mapped_result_fields(extracted, case)
-        extracted["load_steps"] = [step.model_dump(mode="json") for step in case.load_steps]
-        extracted["result_fields"] = [field.model_dump(mode="json") for field in case.result_fields]
-        extracted["step_count"] = len(case.load_steps)
         return extracted
 
     def _input_content(self, model_params: ModelParams) -> str:
+        if model_params.analysis.type is not AnalysisType.STATIC or model_params.analysis.nlgeom:
+            raise SolverError("AbaqusAdapter 当前只支持 nlgeom=False 的线性静力分析。")
+        _ensure_supported_material(model_params)
+        if is_cad_solid_model(model_params):
+            return _solid_static_inp(model_params, model_params.mesh_file)
         if model_params.geometry.type is GeometryType.BEAM:
             return _beam_static_inp(model_params, model_params.mesh_file)
         if model_params.geometry.type is GeometryType.PLATE:
             return _plate_static_inp(model_params, model_params.mesh_file)
         if model_params.geometry.type is GeometryType.SOLID:
-            if is_multi_solid_cad_metadata(model_params.metadata):
-                raise SolverError(
-                    "CAD 多实体模型缺少连接或接触契约，当前求解器只接受单实体 CAD 求解。"
-                )
             return _solid_static_inp(model_params, model_params.mesh_file)
         raise SolverError(f"AbaqusAdapter 不支持 {model_params.geometry.type.value} 几何输入生成。")
 
@@ -370,47 +394,59 @@ def _resolve_launcher(value: str) -> str | None:
     return shutil.which(value)
 
 
-def _configure_abaqus_step(section: str, step_id: str, increments: int) -> str:
-    """为多步输入设置稳定的步骤名和最大增量数。"""
+def _abaqus_solver_version(files: list[Path]) -> str | None:
+    """从求解生成的 DAT 或 MSG 标题读取 Abaqus 版本。"""
+
+    for path in files:
+        if path.suffix.lower() not in {".dat", ".msg"} or not path.is_file():
+            continue
+        with path.open(encoding="utf-8", errors="replace") as stream:
+            for line in islice(stream, 40):
+                match = re.match(r"^\s*Abaqus\s+(20[0-9]{2}(?:[.-][0-9]+)?)\s+Date\s+", line)
+                if match is not None:
+                    return match[1]
+    return None
+
+
+def _configure_abaqus_step(section: str, step: LoadStepSpec, *, capture_points: bool) -> str:
+    """保留载荷和边界条件，使用 Abaqus 的场量与历史输出指令。"""
 
     lines = section.splitlines()
-    cleaned: list[str] = []
-    legacy_output_marker = False
+    compiled: list[str] = []
+    skip_data = False
     for line in lines:
         stripped = line.strip().upper()
-        if stripped in {"*NODE FILE", "*EL FILE", "*ELEMENT FILE"}:
-            legacy_output_marker = True
+        keyword = stripped.split(",", 1)[0]
+        if keyword in {"*NODE FILE", "*EL FILE", "*ELEMENT FILE", "*EL PRINT"}:
+            skip_data = True
             continue
-        if legacy_output_marker and not stripped.startswith("*"):
-            legacy_output_marker = False
+        if skip_data and not stripped.startswith("*"):
             continue
-        legacy_output_marker = False
-        cleaned.append(line)
-    lines = cleaned
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        if line.strip().upper().startswith("*STEP"):
-            lines[index] = f"*STEP, NAME={step_id}, INC={increments}"
-        elif line.strip().upper().startswith("*STATIC"):
-            lines[index] = "*STATIC"
-            if index + 1 >= len(lines) or lines[index + 1].lstrip().startswith("*"):
-                lines.insert(index + 1, "1., 1., 1e-5, 1.")
-                index += 1
-        elif line.strip().upper().startswith("*END STEP"):
-            lines[index:index] = [
-                "*OUTPUT, FIELD, NUMBER INTERVAL=1",
-                "*NODE OUTPUT",
-                "U, RF",
-                "*ELEMENT OUTPUT, POSITION=INTEGRATION POINTS",
-                "S, E, EVOL, SENER",
-                "*OUTPUT, HISTORY, FREQUENCY=1",
-                "*ENERGY OUTPUT",
-                "ALLIE, ALLSE, ALLWK, ALLPD",
-            ]
-            index += 8
-        index += 1
-    return "\n".join(lines) + "\n"
+        skip_data = False
+        if keyword == "*STEP":
+            compiled.append(f"*STEP, NAME={step.step_id}, INC={step.increments}, AMPLITUDE=RAMP")
+        elif keyword == "*STATIC":
+            # 载荷从上一步末值线性变化至当前步的输入值，最后一个增量结束于声明时长。
+            increment = step.duration / step.increments
+            compiled.extend(["*STATIC, DIRECT", f"{increment:.12g}, {step.duration:.12g}"])
+            skip_data = True
+        elif keyword == "*END STEP":
+            compiled.extend(
+                [
+                    f"*OUTPUT, FIELD, FREQUENCY={step.output_interval}",
+                    "*NODE OUTPUT",
+                    "U, RF",
+                    "*ELEMENT OUTPUT, POSITION=INTEGRATION POINTS",
+                    "S, E, EVOL, SENER, COORD" if capture_points else "S, E, EVOL, SENER",
+                    f"*OUTPUT, HISTORY, FREQUENCY={step.output_interval}",
+                    "*ENERGY OUTPUT",
+                    "ALLIE, ALLSE, ALLWK, ALLPD",
+                    "*END STEP",
+                ]
+            )
+        else:
+            compiled.append(line)
+    return "\n".join(compiled) + "\n"
 
 
 def _odb_script(odb: Path, output: Path) -> str:
@@ -418,6 +454,7 @@ def _odb_script(odb: Path, output: Path) -> str:
     output_literal = repr(str(output.resolve()))
     return f"""# -*- coding: utf-8 -*-
 import json
+from abaqusConstants import DOUBLE_PRECISION, INTEGRATION_POINT
 from odbAccess import openOdb
 
 def _flatten(data):
@@ -435,7 +472,7 @@ def _flatten(data):
 def _field_location(key):
     if key in ("U", "RF"):
         return "node"
-    if key in ("S", "E", "SENER", "ENER"):
+    if key in ("S", "E", "SENER", "COORD"):
         return "integration_point"
     return "element"
 
@@ -463,17 +500,40 @@ def _field_units(key):
         "S": "MPa",
         "E": "",
         "EVOL": "mm^3",
+        "COORD": "mm",
         "SENER": "N/mm^2",
-        "ENER": "N*mm",
     }}.get(key, "")
 
 def _field_payload(key, field_output):
     values = {{}}
+    location = _field_location(key)
+    global_basis = location == "integration_point"
     for index, value in enumerate(field_output.values):
-        data = _flatten(value.data)
-        payload = data[0] if len(data) == 1 else data
-        values[_value_key(value, index)] = payload
-    return {{"location": _field_location(key), "unit": _field_units(key), "values": values}}
+        double = value.precision == DOUBLE_PRECISION
+        data = _flatten(value.dataDouble if double else value.data)
+        label = _value_key(value, index)
+        if label in values:
+            raise RuntimeError("ODB field %s has a duplicate label: %s" % (key, label))
+        if location == "integration_point" and value.position != INTEGRATION_POINT:
+            raise RuntimeError("ODB field %s is not an integration point field" % key)
+        if key in ("S", "E"):
+            # 局部材料坐标不能作为全局张量参与逐点比较。
+            local = value.localCoordSystemDouble if double else value.localCoordSystem
+            if local is not None:
+                global_basis = False
+        values[label] = data[0] if len(data) == 1 else data
+    payload = {{"location": location, "unit": _field_units(key),
+               "values": values, "source": key}}
+    labels = list(field_output.componentLabels)
+    if key == "COORD" and labels == ["COORD1", "COORD2", "COORD3"]:
+        labels = ["x", "y", "z"]
+    if labels:
+        payload["components"] = labels
+    if global_basis:
+        payload["basis"] = {GLOBAL_CARTESIAN!r}
+    if key == "E":
+        payload["shear_convention"] = "engineering"
+    return payload
 
 def _history_payload(step):
     history = {{}}
@@ -491,30 +551,39 @@ try:
     steps = []
     for name, step in odb.steps.items():
         frames = []
-        for frame_index, frame in enumerate(step.frames):
+        for frame in step.frames:
             fields = {{}}
-            for key in ("U", "S", "E", "EVOL", "SENER", "ENER", "RF"):
+            for key in ("U", "S", "E", "EVOL", "SENER", "RF", "COORD"):
                 if key not in frame.fieldOutputs:
                     continue
                 fields[key] = _field_payload(key, frame.fieldOutputs[key])
-            frames.append({{"frame_index": frame_index,
-                            "frame_role": "initial" if frame_index == 0 else "solution",
+            increment = int(frame.incrementNumber)
+            step_time = float(frame.frameValue)
+            frames.append({{"frame_index": increment,
+                            "frame_role": "initial" if increment == 0 else "solution",
+                            "total_time": float(step.totalTime) + step_time,
                             "fields": fields}})
         history = _history_payload(step)
         energy_history = history.get("ALLIE", [])
-        for frame_index, frame in enumerate(frames):
-            if frame_index < len(energy_history):
+        for odb_frame, frame in zip(step.frames, frames):
+            # 场输出与历史输出频率可以不同，只关联相同的步内时间。
+            step_time = float(odb_frame.frameValue)
+            matches = [value for time, value in energy_history
+                       if abs(time - step_time) <= max(1.0e-12, 1.0e-7 * abs(step_time))]
+            if len(matches) == 1:
                 frame["fields"]["ENER"] = {{
                     "location": "global",
                     "unit": "N*mm",
-                    "values": {{"ALLIE": energy_history[frame_index][1]}},
+                    "source": "ODB ALLIE",
+                    "values": {{"ALLIE": matches[0]}},
                 }}
         final_fields = frames[-1]["fields"] if frames else {{}}
-        steps.append({{"name": name, "frame": len(step.frames) - 1,
+        steps.append({{"name": name, "frame": frames[-1]["frame_index"] if frames else None,
                       "fields": final_fields, "frames": frames, "history": history}})
     nodes = {{}}
     elements = {{}}
     element_centroids = {{}}
+    element_types = {{}}
     for instance_name, instance in odb.rootAssembly.instances.items():
         for node in instance.nodes:
             label = str(int(node.label))
@@ -527,6 +596,7 @@ try:
                 raise RuntimeError("多个实例存在重复单元标签，无法生成无歧义的单元场。")
             connectivity = [str(int(value)) for value in element.connectivity]
             elements[label] = connectivity
+            element_types[label] = str(element.type)
             points = [nodes[node] for node in connectivity]
             element_centroids[label] = [
                 sum(point[index] for point in points) / len(points)
@@ -535,9 +605,11 @@ try:
     with open({output_literal}, "w") as stream:
         json.dump(
             {{"solver": "Abaqus/Standard", "steps": steps, "nodes": nodes,
-              "elements": elements, "element_centroids": element_centroids}},
+              "elements": elements, "element_centroids": element_centroids,
+              "element_types": element_types}},
             stream,
             sort_keys=True,
+            allow_nan=False,
         )
 finally:
     odb.close()

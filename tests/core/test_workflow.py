@@ -389,74 +389,100 @@ def test_designer_rejects_incomplete_intent_after_llm_structured_extraction_fail
         ),
     )
 
-    with pytest.raises(ValueError, match="缺少必要参数: 材料、载荷方向"):
+    with pytest.raises(ValueError, match="缺少必要参数: 梁长、矩形截面尺寸、材料、载荷方向"):
         DesignerAgent(config).design_with_trace(task)
     assert any("\nAgent: Designer\n" in prompt for prompt in prompts)
 
 
-def test_designer_uses_llm_structured_model_params(
+@pytest.mark.parametrize("mode", ["sequential", "dag"])
+@pytest.mark.parametrize(
+    ("request_text", "code", "diagnostic"),
+    [
+        ("请对这根梁完成结构静力求解", "missing_required_inputs", "梁长"),
+        (
+            _STATIC_BEAM_REQUEST.replace("长1000mm", "长1000mm、梁长900mm"),
+            "ambiguous_request",
+            "梁长",
+        ),
+        (
+            _STATIC_BEAM_REQUEST.replace("长1000mm", "长1000mm²"),
+            "invalid_required_inputs",
+            "梁长",
+        ),
+        (
+            "矩形板300mmx200mmx5inch，材料钢，四边简支，承受0.01MPa均布压力静力分析",
+            "invalid_required_inputs",
+            "板厚",
+        ),
+        (
+            _STATIC_BEAM_REQUEST.replace("1kN/m", "1kN/min"),
+            "invalid_required_inputs",
+            "载荷",
+        ),
+        (
+            _STATIC_BEAM_REQUEST.replace("向下", "向下或向上"),
+            "ambiguous_request",
+            "载荷方向",
+        ),
+        (
+            _STATIC_BEAM_REQUEST.replace("一端固支", "两端都固支"),
+            "invalid_required_inputs",
+            "固定边界",
+        ),
+        (_STATIC_SOLID_REQUEST + "，按非线性求解", "invalid_required_inputs", "分析类型"),
+        (_STATIC_BEAM_REQUEST.replace("材料钢", "材料钢或铝"), "ambiguous_request", "材料"),
+        (
+            _PERFORATED_PLATE_REQUEST.replace("中心圆孔", "圆孔孔心x=100mm、"),
+            "missing_required_inputs",
+            "孔心 Y",
+        ),
+    ],
+)
+def test_natural_language_gate_blocks_unverified_physical_inputs(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mode: str,
+    request_text: str,
+    code: str,
+    diagnostic: str,
 ) -> None:
+    # 完整候选包括原始请求未声明或与其冲突的工程输入。
+    candidate = tc01_model_params().model_copy(update={"case_id": "STATIC-BEAM"})
+
     def fake_completion(prompt: str, _config: object) -> str:
-        assert "ModelParams" in prompt
-        return json.dumps(
-            {
-                "geometry": {
-                    "type": "beam",
-                    "length": 1000,
-                    "section": {"profile": "rectangular", "b": 20, "h": 40},
-                },
-                "material": {
-                    "elastic_modulus": 210000,
-                    "poissons_ratio": 0.3,
-                    "density": 7.85e-9,
-                },
-                "loads": [
-                    {
-                        "type": "force",
-                        "magnitude": 1000,
-                        "direction": [0, -1, 0],
-                        "position": [1000, 0, 0],
-                    }
-                ],
-                "bcs": [
-                    {
-                        "type": "fixed",
-                        "position": [0, 0, 0],
-                    }
-                ],
-                "mesh": {"element_type": "B31", "seed_size": 10},
-                "analysis": {"type": "static", "solver": "external"},
-                "case_id": "",
-                "load_case": "",
-                "metadata": {"source": "llm"},
-            },
-            ensure_ascii=False,
-        )
+        return candidate.model_dump_json() if "\nAgent: Designer\n" in prompt else "{}"
+
+    def must_not_run(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("无效请求不能进入网格或求解阶段")
 
     monkeypatch.setattr("mechagent.orchestrator.llm_advisor.completion", fake_completion)
-    config = MechAgentConfig(
-        orchestrator=OrchestratorSettings(use_llm_agents=True),
-        llm=LLMSettings(base_url="https://example.com/v1", api_key="key", model="demo"),
+    monkeypatch.setattr(
+        "mechagent.orchestrator.agents.mesh.MeshAgent.generate_with_trace", must_not_run
     )
-    task = TaskItem(
-        task_id="TASK_1",
-        case_id="STATIC-STRUCTURAL",
-        capability_id="structural_static",
-        title="结构静力分析",
-        intent=SimulationIntent(
-            raw_request="请对这根梁完成结构静力求解",
-            capability_id="structural_static",
-        ),
+    monkeypatch.setattr("mechagent.orchestrator.agents.solver.SolverAgent.solve", must_not_run)
+    agent = MechAgent(
+        MechAgentConfig(
+            orchestrator=OrchestratorSettings(mode=mode, use_llm_agents=True),
+            llm=LLMSettings(base_url="https://example.com/v1", api_key="key", model="demo"),
+            output=OutputSettings(output_dir=tmp_path),
+        )
     )
 
-    output = DesignerAgent(config).design_with_trace(task)
+    inspection = agent.inspect(request_text)
+    result = agent.run(request_text)
 
-    assert output.designer_llm_trace.used is True
-    assert output.designer_llm_trace.error is None
-    assert output.model_params.case_id == "STATIC-BEAM"
-    assert output.model_params.load_case == "cantilever_tip_force"
-    assert output.model_params.metadata["source"] == "llm_structured"
+    assert inspection.ready is False
+    assert inspection.errors[0]["code"] == code
+    assert result.summary["success"] is False
+    error = result.summary["errors"][0]
+    assert error["node"] == "designer"
+    assert error["code"] == code
+    assert diagnostic in error["message"]
+    assert bool(error["missing_fields"]) is (code == "missing_required_inputs")
+    task = result.summary["tasks"][0]
+    assert task["model_params"] is None
+    assert task["designer_llm_trace"]["used"] is True
+    assert task["designer_llm_trace"]["error"] is None
 
 
 def test_designer_prefers_validated_local_params_over_llm_structured_drift(

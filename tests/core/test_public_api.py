@@ -87,7 +87,7 @@ def test_sdk_inspect_rejects_low_confidence_before_execution(
                 capability_id="structural_static",
                 title="结构静力分析",
                 intent=SimulationIntent(
-                    raw_request="完整请求",
+                    raw_request="长1000mm、截面20mmx40mm、材料钢的悬臂梁，一端固支，向下1000N",
                     capability_id="structural_static",
                     confidence=0.79,
                 ),

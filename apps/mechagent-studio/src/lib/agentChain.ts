@@ -1,5 +1,4 @@
 import type { AgentTrace, StageKey, StudioRunResponse, TaskSummary } from "../types";
-import { PERCENT_FORMATTER } from "./constants";
 import {
   arrayValue,
   finiteNumberValue,
@@ -9,8 +8,8 @@ import {
   textValue,
   uniqueStrings
 } from "./format";
-import { geometryLabel, materialLabel, boundaryLabel, loadLabel, meshLabel } from "./labels";
-import { taskRelativeError, taskStatus } from "./results";
+import { geometryLabel, materialLabel, boundaryLabel, loadLabel, meshLabel, solverLabel } from "./labels";
+import { referenceErrorItem, referenceToleranceItem, taskStatus } from "./results";
 import { normalizeErrorNode } from "./stages";
 import type { AgentChainItem, AgentChainTone, DisplayItem } from "./uiTypes";
 
@@ -80,7 +79,7 @@ export function buildAgentChain(
       summary: solver ? solverResultLabel(solver) : "求解结果待生成",
       tone: solverAgentTone(result, task),
       details: [
-        { label: "求解器", value: solver?.solver || "N/A" },
+        { label: "求解器", value: solverLabel(solver?.solver) || "N/A" },
         { label: "模型", value: solver?.model_case_id || task.case_id || "N/A" },
         { label: "结果", value: solver ? solverResultLabel(solver) : "N/A" },
         { label: "文件", value: `${solver?.output_files?.length ?? 0} 个` }
@@ -101,10 +100,11 @@ export function buildAgentChain(
       summary: analystSummary(task),
       tone: analystTone(result, task),
       details: [
-        { label: "状态", value: taskStatus(task).label },
-        { label: "参考", value: referenceLabel(solver) },
-        { label: "误差", value: taskRelativeError(task) },
-        { label: "阈值", value: toleranceLabel(solver) }
+        { label: "案例状态", value: taskStatus(task).label },
+        ...(solver?.verification_step ? [{ label: "分析步", value: solver.verification_step }] : []),
+        { label: "参考值", value: referenceLabel(solver) },
+        referenceErrorItem(solver),
+        referenceToleranceItem(solver)
       ],
       trace: analystTrace
     },
@@ -319,9 +319,7 @@ function compactScalar(value: unknown) {
 }
 
 function analystSummary(task: TaskSummary) {
-  const status = taskStatus(task);
-  const relative = taskRelativeError(task);
-  return relative === "N/A" ? status.label : `${status.label} · 误差 ${relative}`;
+  return taskStatus(task).label;
 }
 
 function referenceLabel(solver: TaskSummary["solver_result"] | undefined) {
@@ -329,13 +327,6 @@ function referenceLabel(solver: TaskSummary["solver_result"] | undefined) {
     return "N/A";
   }
   return `${formatNumber(solver.reference)} ${solver.unit ?? ""}`.trim();
-}
-
-function toleranceLabel(solver: TaskSummary["solver_result"] | undefined) {
-  if (!solver || solver.tolerance === undefined || solver.tolerance === null) {
-    return "N/A";
-  }
-  return PERCENT_FORMATTER.format(solver.tolerance);
 }
 
 function traceValue(value: unknown): AgentTrace | null {

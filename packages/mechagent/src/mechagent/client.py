@@ -2,16 +2,33 @@
 
 from __future__ import annotations
 
+import base64
 import math
 from collections.abc import Mapping
+from ipaddress import ip_address
+from pathlib import Path
 from typing import Any, TypeAlias
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 import httpx
 
+from mechagent.orchestrator.cad_case import CADCaseInput, CADPreview, cad_format, read_cad_source
+from mechagent.orchestrator.structured_case import StructuredCaseInput
+
 DEFAULT_STUDIO_BASE_URL = "http://127.0.0.1:8765/api/v1"
 QueryValue: TypeAlias = str | int | None
+
+
+def _is_loopback(host: str | None) -> bool:
+    if host is None:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 class StudioClientError(RuntimeError):
@@ -66,6 +83,8 @@ class StudioClient:
             headers=headers,
             timeout=timeout,
             transport=transport,
+            # 回环目标直连，避免代理接收本机 API key。
+            trust_env=not _is_loopback(parsed.hostname),
         )
 
     def close(self) -> None:
@@ -197,6 +216,93 @@ class StudioClient:
             json={
                 "request": request,
                 "use_llm_agents": use_llm_agents,
+                "project_id": project_id,
+                "organization": organization,
+            },
+            idempotency_key=self._idempotency_key(idempotency_key),
+        )
+
+    def inspect_case(
+        self,
+        submission: StructuredCaseInput,
+        *,
+        project_id: str = "default",
+        organization: str | None = None,
+    ) -> dict[str, Any]:
+        """预检结构化案例，不启动求解。"""
+
+        return self._request(
+            "POST",
+            "cases/inspect",
+            json={
+                **submission.model_dump(mode="json"),
+                "project_id": project_id,
+                "organization": organization,
+            },
+        )
+
+    def create_case_job(
+        self,
+        submission: StructuredCaseInput,
+        *,
+        project_id: str = "default",
+        organization: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """提交结构化案例，由共用作业接口查询、取消与下载。"""
+
+        return self._request(
+            "POST",
+            "cases/jobs",
+            json={
+                **submission.model_dump(mode="json"),
+                "project_id": project_id,
+                "organization": organization,
+            },
+            idempotency_key=self._idempotency_key(idempotency_key),
+        )
+
+    def inspect_cad(
+        self,
+        source: Path,
+        *,
+        project_id: str = "default",
+        organization: str | None = None,
+    ) -> CADPreview:
+        """上传 CAD 快照以读取拓扑，不创建仿真作业。"""
+
+        return CADPreview.model_validate(
+            self._request(
+                "POST",
+                "cad/inspect",
+                json={
+                    "format": cad_format(source),
+                    "content_base64": base64.b64encode(read_cad_source(source)).decode("ascii"),
+                    "project_id": project_id,
+                    "organization": organization,
+                },
+            )
+        )
+
+    def create_cad_job(
+        self,
+        submission: CADCaseInput,
+        source: Path,
+        *,
+        project_id: str = "default",
+        organization: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """将源文件和确认过的面区域一起提交给作业队列。"""
+
+        if cad_format(source) != submission.source.format:
+            raise ValueError("CAD 文件格式必须与确认的预览一致。")
+        return self._request(
+            "POST",
+            "cad/jobs",
+            json={
+                "case": submission.model_dump(mode="json"),
+                "content_base64": base64.b64encode(read_cad_source(source)).decode("ascii"),
                 "project_id": project_id,
                 "organization": organization,
             },

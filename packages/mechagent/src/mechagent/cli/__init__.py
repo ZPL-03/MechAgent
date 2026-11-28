@@ -6,14 +6,15 @@ import json
 import math
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
 import typer
+from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
-from mechagent import MechAgent
-from mechagent.config import config_to_public_dict
+from mechagent import CADCaseInput, MechAgent, MechAgentResult, StructuredCaseInput
+from mechagent.config import MechAgentConfig, config_to_public_dict
 from mechagent.core.validation import run_core_benchmarks
 from mechagent.diagnostics import run_environment_diagnostics
 from mechagent.evidence import verify_manifest
@@ -26,11 +27,16 @@ from mechagent.examples import (
 from mechagent.knowledge import build_index, query_index, standardize_documents
 from mechagent.llm import LLMConfig, check_connection
 from mechagent.orchestrator.capabilities import SimulationCapability, all_capabilities
+from mechagent.redaction import redact_sensitive_text
 from mechagent.ui import run_studio
 
 app = typer.Typer(help="MechAgent 命令行工具。")
+case_app = typer.Typer(help="预检和执行结构化仿真案例。")
+cad_app = typer.Typer(help="查看 CAD 拓扑并执行经确认的静力案例。")
 config_app = typer.Typer(help="配置管理。")
 knowledge_app = typer.Typer(help="知识库管理。")
+app.add_typer(case_app, name="case")
+app.add_typer(cad_app, name="cad")
 app.add_typer(config_app, name="config")
 app.add_typer(knowledge_app, name="knowledge")
 console = Console()
@@ -42,11 +48,22 @@ def verify_evidence(
     require_provenance: bool = typer.Option(
         False,
         "--require-provenance",
-        help="要求清单绑定源提交、运行时、配置摘要和工具版本。",
+        help="要求清单包含格式有效的来源记录。",
+    ),
+    expected_commit: Optional[str] = typer.Option(
+        None, "--expected-commit", help="要求来源为指定完整 Git 提交且工作树干净。"
+    ),
+    require_passed: bool = typer.Option(
+        False, "--require-passed", help="要求清单的验收状态为 passed。"
     ),
 ) -> None:
-    """校验证据清单的 provenance、相对路径、文件大小与 SHA-256。"""
-    errors = verify_manifest(path, require_provenance=require_provenance)
+    """校验证据文件的路径、大小、SHA-256 及指定的来源与判定。"""
+    errors = verify_manifest(
+        path,
+        require_provenance=require_provenance,
+        expected_commit=expected_commit,
+        require_passed=require_passed,
+    )
     _echo_json({"valid": not errors, "errors": errors})
     if errors:
         raise typer.Exit(1)
@@ -69,7 +86,7 @@ def studio(
     request: Optional[str] = typer.Option(
         None, "--request", "-r", help="打开工作台时填入的自然语言请求。"
     ),
-    llm_agents: bool = typer.Option(False, "--llm-agents", help="打开工作台时启用参数补全开关。"),
+    llm_agents: bool = typer.Option(False, "--llm-agents", help="打开工作台时启用 LLM 辅助。"),
     view: StudioView = typer.Option(
         StudioView.geometry,
         "--view",
@@ -110,7 +127,7 @@ def demo(
         "-e",
         help="自然语言示例编号。",
     ),
-    llm_agents: bool = typer.Option(False, "--llm-agents", help="打开工作台时启用参数补全开关。"),
+    llm_agents: bool = typer.Option(False, "--llm-agents", help="打开工作台时启用 LLM 辅助。"),
     view: StudioView = typer.Option(
         StudioView.geometry,
         "--view",
@@ -261,6 +278,10 @@ def run(
 
     agent = MechAgent.from_config(config)
     result = agent.run(request, use_llm_agents=True if llm_agents else None)
+    _emit_run(result, json_output=json_output)
+
+
+def _emit_run(result: MechAgentResult, *, json_output: bool) -> None:
     if json_output:
         _echo_json(result.summary)
         if not result.summary.get("success", False):
@@ -301,6 +322,93 @@ def inspect(
     _print_inspection(payload)
     if not inspection.ready:
         raise typer.Exit(code=1)
+
+
+def _case_input_error(exc: OSError | ValueError) -> NoReturn:
+    if isinstance(exc, ValidationError):
+        detail = [
+            {
+                "field": ".".join(map(str, error["loc"])),
+                "message": redact_sensitive_text(error["msg"]),
+            }
+            for error in exc.errors(include_input=False, include_context=False, include_url=False)
+        ]
+    else:
+        detail = [{"field": "case", "message": redact_sensitive_text(str(exc))}]
+    _echo_json({"ready": False, "code": "case_input_invalid", "errors": detail})
+    raise typer.Exit(code=2)
+
+
+@case_app.command("inspect")
+def inspect_case_file(
+    file: Path = typer.Argument(..., help="SimulationCase JSON 文件。"),
+    config: Optional[Path] = typer.Option(None, help="执行配置文件路径。"),
+) -> None:
+    """校验案例并输出 JSON，不生成网格或启动求解器。"""
+
+    try:
+        submission = StructuredCaseInput.from_json_file(file)
+        config_path = config if config is not None else Path("config/mechagent.yaml")
+        agent = (
+            MechAgent.from_config(config_path)
+            if config is not None or config_path.is_file()
+            else MechAgent(MechAgentConfig())
+        )
+        payload = agent.inspect_case(submission)
+    except (OSError, ValueError) as exc:
+        _case_input_error(exc)
+    _echo_json(payload)
+
+
+@case_app.command("run")
+def run_case_file(
+    file: Path = typer.Argument(..., help="SimulationCase JSON 文件。"),
+    config: Path = typer.Option(Path("config/mechagent.yaml"), help="配置文件路径。"),
+    json_output: bool = typer.Option(False, "--json", help="输出结构化 JSON 摘要。"),
+) -> None:
+    """按案例声明的分析步和求解器执行仿真。"""
+
+    try:
+        submission = StructuredCaseInput.from_json_file(file)
+    except (OSError, ValueError) as exc:
+        _case_input_error(exc)
+    agent = MechAgent.from_config(config)
+    try:
+        result = agent.run_case(submission)
+    except ValueError as exc:
+        _case_input_error(exc)
+    _emit_run(result, json_output=json_output)
+
+
+@cad_app.command("inspect")
+def inspect_cad_file(
+    source: Path = typer.Argument(..., help="STEP、IGES 或 BREP 文件。"),
+    config: Path = typer.Option(Path("config/mechagent.yaml"), help="配置文件路径。"),
+) -> None:
+    """输出源文件摘要、拓扑 ID 和区域候选。"""
+
+    try:
+        preview = MechAgent.from_config(config).inspect_cad(source)
+    except (OSError, ValueError) as exc:
+        _case_input_error(exc)
+    _echo_json(preview.model_dump(mode="json"))
+
+
+@cad_app.command("run")
+def run_cad_file(
+    source: Path = typer.Argument(..., help="与预览一致的 STEP、IGES 或 BREP 文件。"),
+    file: Path = typer.Argument(..., help="经确认的 CADCaseInput JSON 文件。"),
+    config: Path = typer.Option(Path("config/mechagent.yaml"), help="配置文件路径。"),
+    json_output: bool = typer.Option(False, "--json", help="输出结构化 JSON 摘要。"),
+) -> None:
+    """按明确的外部面区域生成网格并执行静力求解。"""
+
+    try:
+        submission = CADCaseInput.from_json_file(file)
+        result = MechAgent.from_config(config).run_cad_case(submission, source)
+    except (OSError, ValueError) as exc:
+        _case_input_error(exc)
+    _emit_run(result, json_output=json_output)
 
 
 @app.command()
@@ -531,7 +639,7 @@ def _print_run_summary(summary: dict[str, Any]) -> None:
     table.add_column("算例")
     table.add_column("状态")
     table.add_column("主结果")
-    table.add_column("相对误差")
+    table.add_column("参考误差")
     table.add_column("求解器")
     for item in tasks:
         task = item if isinstance(item, dict) else {}
@@ -542,7 +650,7 @@ def _print_run_summary(summary: dict[str, Any]) -> None:
             _text(solver.get("model_case_id") or task.get("case_id"), "-"),
             _task_status(task, solver, error),
             _main_result(solver),
-            _percent_text(solver.get("relative_error"), precision=4),
+            _reference_error_text(solver),
             _text(solver.get("solver"), "-"),
         )
     console.print(table)
@@ -553,9 +661,9 @@ def _print_inspection(inspection: dict[str, Any]) -> None:
     table.add_column("任务", no_wrap=True)
     table.add_column("能力", no_wrap=True)
     table.add_column("几何", no_wrap=True)
-    table.add_column("完整度", no_wrap=True)
+    table.add_column("状态", no_wrap=True)
     table.add_column("缺项", no_wrap=True)
-    missing_details: list[tuple[str, list[str]]] = []
+    blockers_by_task: list[tuple[str, str]] = []
     tasks = inspection.get("tasks")
     if isinstance(tasks, list) and tasks:
         for item in tasks:
@@ -563,13 +671,21 @@ def _print_inspection(inspection: dict[str, Any]) -> None:
             missing = task.get("missing_fields")
             missing_values = [str(value) for value in missing] if isinstance(missing, list) else []
             task_id = _text(task.get("task_id"), "-")
-            if missing_values:
-                missing_details.append((task_id, missing_values))
+            blockers = task.get("execution_blockers")
+            if isinstance(blockers, list):
+                blockers_by_task.extend((task_id, str(message)) for message in blockers)
+            status = (
+                "可执行"
+                if task.get("execution_ready")
+                else "需补充"
+                if missing_values
+                else "待修正"
+            )
             table.add_row(
                 task_id,
                 _text(task.get("capability_id"), "-"),
                 _text(task.get("geometry_type"), "-"),
-                "可执行" if bool(task.get("complete")) else "需补充",
+                status,
                 f"{len(missing_values)} 项" if missing_values else "-",
             )
     else:
@@ -579,10 +695,10 @@ def _print_inspection(inspection: dict[str, Any]) -> None:
             message = _text(errors[0].get("message"), "-")
         table.add_row("-", "-", "-", "无法识别", message)
     console.print(table)
-    if missing_details:
-        console.print("补参建议")
-        for task_id, missing_values in missing_details:
-            console.print(f"- {task_id}: {'、'.join(missing_values)}")
+    if blockers_by_task:
+        console.print("输入诊断")
+        for task_id, message in blockers_by_task:
+            console.print(f"- {task_id}: {message}", markup=False)
 
 
 def _capability_payload(capability: SimulationCapability) -> dict[str, Any]:
@@ -615,11 +731,16 @@ def _task_status(
 ) -> str:
     if error:
         return "失败"
-    status = str(solver.get("verification_status") or "").lower()
+    case_status = solver.get("case_verification_status")
+    status = str(case_status or solver.get("verification_status") or "")
+    if not case_status and solver.get("verification_step") and status != "failed":
+        return "未验证"
     if status == "passed":
         return "通过"
     if status == "failed":
-        return "失败"
+        return "未通过" if solver.get("success") is True else "失败"
+    if status == "unverified":
+        return "未验证"
     if _bool_value(task.get("success")) or _bool_value(solver.get("success")):
         return "完成"
     return "待确认"
@@ -635,6 +756,13 @@ def _main_result(solver: dict[str, Any]) -> str:
         return "-"
     unit = str(solver.get("unit") or "").strip()
     return f"{value:.6g} {unit}".strip()
+
+
+def _reference_error_text(solver: dict[str, Any]) -> str:
+    absolute = _number_value(solver.get("absolute_error"))
+    if absolute is not None:
+        return f"{absolute:.6g} {solver.get('unit') or ''}".strip()
+    return _percent_text(solver.get("relative_error"), precision=4)
 
 
 def _percent_text(value: Any, *, precision: int) -> str:

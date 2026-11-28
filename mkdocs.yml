@@ -1,5 +1,5 @@
 site_name: MechAgent
-site_description: 自然语言驱动开源 CAE/FEA 工作流的多智能体仿真产品与编排框架
+site_description: 开源 CAE/FEA 多智能体编排框架
 repo_url: https://github.com/ZPL-03/MechAgent
 repo_name: ZPL-03/MechAgent
 theme:
@@ -7,10 +7,10 @@ theme:
   language: zh
 nav:
   - 首页: index.md
-  - 产品与使用:
-      - 产品蓝图: product_blueprint.md
-      - 长周期开发计划书: development_plan.md
+  - 使用:
+      - 本地开发配置: local_setup.md
       - Studio 使用指南: studio_ui.md
+      - 部署与数据安全: MechAgent-threat-model.md
   - 设计与前端:
       - 设计系统规范: design_system.md
       - 前端架构: frontend_architecture.md
@@ -20,13 +20,15 @@ nav:
       - 能力与自然语言解析: capabilities.md
       - 几何、AI 建模与网格边界: geometry_ai.md
       - 求解器、网格与后处理: solver_mesh.md
-      - 技术报告: technical_report.md
   - 验证与开发:
       - 验证与质量门禁: validation.md
-      - 本地开发配置: local_setup.md
       - 脚本职责目录: script_catalog.md
-      - 威胁模型: MechAgent-threat-model.md
+      - 开发计划: development_plan.md
+validation:
+  links:
+    anchors: warn
 markdown_extensions:
+  - attr_list
   - admonition
   - tables
   - toc:

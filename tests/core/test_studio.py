@@ -18,6 +18,8 @@ from typer.testing import CliRunner
 
 from mechagent.cli import app
 from mechagent.config import AuthPrincipalSettings, StudioSettings
+from mechagent.runtime.artifacts import ArtifactStore, ArtifactTransferError
+from mechagent.runtime.store import JobStore
 from mechagent.ui.server import (
     _browser_url,
     _studio_entry_url,
@@ -66,6 +68,61 @@ def test_studio_rate_limit_returns_429_with_retry_metadata(tmp_path: Path) -> No
         "code": "rate_limited",
         "detail": "请求频率超过当前 Studio 限额。",
     }
+
+
+def test_studio_session_reports_identity_and_authorized_scope(tmp_path: Path) -> None:
+    token = "studio-session-fixture"
+    settings = StudioSettings(
+        database=tmp_path / "session.sqlite3",
+        auth_required=True,
+        auth_api_key_sha256=hashlib.sha256(token.encode()).hexdigest(),
+        auth_subject="reader",
+        auth_organization="engineering",
+        auth_roles=["viewer"],
+        auth_projects=["bracket", "axle"],
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(create_studio_app(tmp_path / "none.yaml", studio_settings=settings)) as client:
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/v1/health").status_code == 401
+        denied = client.get("/api/v1/session")
+        assert denied.status_code == 401
+        assert denied.headers["cache-control"] == "no-store"
+        identity = client.get("/api/v1/session", headers=headers)
+        assert identity.status_code == 200
+        assert identity.headers["cache-control"] == "no-store"
+        assert identity.json() == {
+            "auth_required": True,
+            "subject": "reader",
+            "organization": "engineering",
+            "roles": ["viewer"],
+            "projects": ["axle", "bracket"],
+            "scope": None,
+        }
+        scoped = client.get("/api/v1/session?project_id=bracket", headers=headers)
+        assert scoped.json()["scope"] == {
+            "organization": "engineering",
+            "project_id": "bracket",
+            "can_submit": False,
+        }
+        for query in ("project_id=weld", "project_id=bracket&organization=external"):
+            assert client.get(f"/api/v1/session?{query}", headers=headers).status_code == 403
+        assert client.get("/api/v1/session?project_id=../", headers=headers).status_code == 422
+
+
+def test_studio_session_requires_explicit_organization_for_global_admin(tmp_path: Path) -> None:
+    settings = StudioSettings(database=tmp_path / "global.sqlite3", auth_organization="*")
+    with TestClient(create_studio_app(tmp_path / "none.yaml", studio_settings=settings)) as client:
+        assert client.get("/api/v1/session").json()["organization"] == "*"
+        ambiguous = client.get("/api/v1/session?project_id=bracket")
+        assert ambiguous.status_code == 400
+        scoped = client.get("/api/v1/session?project_id=bracket&organization=engineering")
+        assert scoped.status_code == 200
+        assert scoped.json()["scope"] == {
+            "organization": "engineering",
+            "project_id": "bracket",
+            "can_submit": True,
+        }
 
 
 def test_studio_authentication_and_project_isolation(tmp_path: Path) -> None:
@@ -571,6 +628,85 @@ def test_studio_sync_run_uses_real_worker(tmp_path: Path) -> None:
         assert len(client.get("/api/jobs").json()["jobs"]) == 1
 
 
+def test_studio_worker_uses_configured_artifact_root_and_result_limit(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text("{}", encoding="utf-8")
+    root = tmp_path / "custom-archive"
+    database = tmp_path / "queue" / "jobs.sqlite3"
+    settings = StudioSettings(database=database, artifact_root=root, max_result_bytes=1024)
+    with TestClient(create_studio_app(config, studio_settings=settings)) as client:
+        response = client.post("/api/v1/jobs", json={"request": "不支持的仿真请求"})
+        assert response.status_code == 202
+        api = f"/api/v1/jobs/{response.json()['job_id']}"
+        for _ in range(300):
+            response = client.get(api)
+            assert response.status_code == 200
+            job = response.json()
+            if job["status"] in {"failed", "succeeded", "interrupted"}:
+                break
+            sleep(0.05)
+        assert job["status"] == "failed"
+        assert job["error_code"] == "result_too_large"
+        assert job["result"] is None
+        evidence = client.get(f"{api}/evidence").json()
+        assert evidence["valid"]
+        assert evidence["manifest"]["details"]["error_code"] == "result_too_large"
+        listing = client.get(f"{api}/artifacts").json()["artifacts"]
+        for item in listing:
+            digest = item["sha256"]
+            assert (root / "objects" / digest[:2] / digest[2:]).is_file()
+        assert listing
+        assert not (database.parent / "objects").exists()
+
+
+def test_studio_cancel_preserves_existing_terminal_evidence(tmp_path: Path) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text("{}", encoding="utf-8")
+    settings = StudioSettings(database=tmp_path / "jobs.sqlite3")
+    store = JobStore.from_settings(settings)
+    job = store.submit("cancelled", False, config, max_queued=1)
+    claimed = store.claim(1)
+    job_id = job["job_id"]
+    assert claimed and store.register(job_id, claimed["token"], 1, 1.0)
+    store.cancel(job_id)
+    assert store.finish(
+        job_id, claimed["token"], "cancelled", error_code="user_cancelled", record_evidence=True
+    )
+    manifest = store.directory(job_id) / "manifest.json"
+    content = manifest.read_bytes()
+    with TestClient(create_studio_app(config, studio_settings=settings)) as client:
+        response = client.post(f"/api/v1/jobs/{job_id}/cancel")
+        assert response.status_code == 202
+        assert response.json()["status"] == "cancelled"
+        assert manifest.read_bytes() == content
+
+
+def test_studio_reports_remote_artifact_read_failure(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    config = tmp_path / "config.yaml"
+    config.write_text("{}", encoding="utf-8")
+    settings = StudioSettings(database=tmp_path / "jobs.sqlite3")
+    store = JobStore.from_settings(settings)
+    job = store.submit("archive", False, config, max_queued=1)
+    claimed = store.claim(1)
+    job_id = job["job_id"]
+    assert claimed and store.register(job_id, claimed["token"], 1, 1.0)
+    assert store.finish(job_id, claimed["token"], "succeeded", result={"ok": True})
+    (store.directory(job_id) / "result.json").unlink()
+
+    def unavailable(_store: ArtifactStore, _digest: str, _destination: Path) -> Path:
+        raise ArtifactTransferError("S3 对象读取请求失败。")
+
+    monkeypatch.setattr(ArtifactStore, "get_file", unavailable)
+    with TestClient(create_studio_app(config, studio_settings=settings)) as client:
+        url = f"/api/v1/jobs/{job_id}"
+        for endpoint in (url, f"{url}/artifacts/result.json"):
+            response = client.get(endpoint)
+            assert response.status_code == 503
+            assert response.json()["code"] == "service_unavailable"
+
+
 def test_studio_jobs_persist_and_expose_retry_evidence(tmp_path: Path) -> None:
     config = tmp_path / "config.yaml"
     config.write_text("{}", encoding="utf-8")
@@ -804,10 +940,15 @@ def test_cli_studio_rejects_invalid_view() -> None:
 def test_cli_studio_rejects_auto_run_without_request() -> None:
     runner = CliRunner()
 
-    result = runner.invoke(app, ["studio", "--auto-run"])
+    result = runner.invoke(
+        app,
+        ["studio", "--auto-run"],
+        env={"COLUMNS": "120", "NO_COLOR": "1", "FORCE_COLOR": None},
+        color=False,
+    )
 
-    assert result.exit_code != 0
-    assert "--auto-run" in result.output
+    assert result.exit_code == 2
+    assert "requires --request" in result.output
 
 
 def test_visualizations_require_real_mesh_and_solver_fields() -> None:
@@ -866,7 +1007,7 @@ def test_visualization_rejects_mesh_without_solver_fields(tmp_path: Path) -> Non
 
     assert visual.kind == "message"
     assert visual.scene is None
-    assert "缺少真实求解场量" in visual.caption
+    assert "FRD 最终解帧" in visual.caption
 
 
 def test_visualization_scene_exposes_displacement_and_stress_fields(tmp_path: Path) -> None:
@@ -1010,6 +1151,73 @@ def test_visualization_scene_aligns_shell_derived_result_nodes(tmp_path: Path) -
     assert nodes[3]["fields"]["sxx"] == 9.0
     assert visual.scene["loads"][0]["region"] == "top_surface"
     assert visual.scene["boundary_conditions"][0]["region"] == "all_edges"
+
+
+def test_tetrahedral_scene_retains_input_connectivity_and_final_fields(tmp_path: Path) -> None:
+    input_file = tmp_path / "curved.inp"
+    input_file.write_text(
+        "\n".join(
+            [
+                "*NODE",
+                "1, 0, 0, 0",
+                "2, 2, 0, 0",
+                "3, 0, 2, 0",
+                "4, 0, 0, 2",
+                "5, 1, -.2, 0",
+                "6, 1, 1, 0",
+                "7, 0, 1, 0",
+                "8, 0, 0, 1",
+                "9, 1, 0, 1",
+                "10, 0, 1, 1",
+                "*ELEMENT, TYPE = C3D10, ELSET=EALL",
+                "37, 1, 2, 3, 4, 5, 6, 7,",
+                "** 续行保留原始单元标签。",
+                "8, 9, 10",
+                "*NODE FILE",
+                "U",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    frd_file = tmp_path / "curved.frd"
+    frd_file.write_text(
+        "\n".join(
+            [
+                "    1PSTEP 1 1 1",
+                " -4  DISP        4    1",
+                *(_frd_line(label, 10.0, 0.0, 0.0) for label in range(1, 11)),
+                " -3",
+                "    1PSTEP 2 1 2",
+                " -4  DISP        4    1",
+                *(_frd_line(label, 20.0, 0.0, 0.0) for label in range(1, 10)),
+                " -3",
+                "    1PSTEP 3 1 2",
+                " -4  STRESS      6    1",
+                *(_frd_line(label, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0) for label in range(1, 11)),
+                " -3",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    task = _task_summary("CURVED", "solid", {"length": 2.0, "width": 2.0, "height": 2.0})
+    solver = cast(dict[str, object], task["solver_result"])
+    solver["output_files"] = [str(input_file), str(frd_file)]
+    visual = visualizations_from_summary({"tasks": [task]})[0]
+
+    assert visual.scene is not None
+    assert visual.scene["mesh"]["element_type"] == "C3D10"
+    assert visual.scene["elements"] == [{"id": 37, "type": "C3D10", "nodes": list(range(1, 11))}]
+    assert visual.scene["nodes"][4]["position"] == [1.0, -0.2, 0.0]
+    assert visual.scene["nodes"][4]["fields"]["s_mises"] == 1.0
+    assert all(field["kind"] == "stress" for field in visual.scene["fields"])
+    assert visual.scene["bounds"]["deformed"] == visual.scene["bounds"]["original"]
+    assert "WebGL" in visual.svg
+
+    broken_input = input_file.read_text(encoding="utf-8").replace("8, 9, 10", "8, 9, 99")
+    input_file.write_text(broken_input, encoding="utf-8")
+    unavailable = visualizations_from_summary({"tasks": [task]})[0]
+    assert unavailable.scene is None
+    assert "网格连接" in unavailable.caption
 
 
 def _beam_summary() -> dict[str, object]:

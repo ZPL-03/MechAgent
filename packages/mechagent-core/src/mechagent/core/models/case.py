@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections.abc import Iterable, Sequence
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from mechagent.core.models.geometry import AnalysisType, LoadType
-from mechagent.core.models.params import CompositeSpec, ModelParams
+from mechagent.core.models.params import CompositeSpec, MaterialSpec, ModelParams
 from mechagent.core.regions import canonical_region_name
 
 CASE_SCHEMA_VERSION = 1
@@ -59,13 +60,26 @@ class UnitSystem(BaseModel):
             name: value if name in {"hole_count", "slot_count"} else _scaled(value, length_factor)
             for name, value in model.geometry.dimensions.items()
         }
-        material = model.material.model_copy(
-            update={
-                "E": _scaled(model.material.E, stress_factor),
-                "rho": _scaled(model.material.rho, density_factor),
-                "composite": _converted_composite(model.material.composite, length_factor),
-            }
-        )
+
+        def convert_material(material: MaterialSpec) -> MaterialSpec:
+            return material.model_copy(
+                update={
+                    "E": _scaled(material.E, stress_factor),
+                    "rho": _scaled(material.rho, density_factor),
+                    "composite": _converted_composite(material.composite, length_factor),
+                }
+            )
+
+        partition = model.cad_partition
+        if partition is not None:
+            partition = partition.model_copy(
+                update={
+                    "materials": {
+                        part: convert_material(material) if material is not None else None
+                        for part, material in partition.materials.items()
+                    }
+                }
+            )
         loads = [
             load.model_copy(
                 update={
@@ -88,15 +102,25 @@ class UnitSystem(BaseModel):
             )
             for bc in model.bcs
         ]
+        refinement = model.mesh.root_refinement
         return model.model_copy(
             update={
                 "geometry": model.geometry.model_copy(update={"dimensions": dimensions}),
-                "material": material,
+                "material": convert_material(model.material),
+                "cad_partition": partition,
                 "loads": loads,
                 "bcs": bcs,
                 "mesh": model.mesh.model_copy(
                     update={
                         "seed_size": _scaled(model.mesh.seed_size, length_factor),
+                        "root_refinement": refinement.model_copy(
+                            update={
+                                "size": _scaled(refinement.size, length_factor),
+                                "depth": _scaled(refinement.depth, length_factor),
+                            }
+                        )
+                        if refinement is not None
+                        else None,
                         "local_size_fields": [
                             item.model_copy(
                                 update={
@@ -105,6 +129,16 @@ class UnitSystem(BaseModel):
                                 }
                             )
                             for item in model.mesh.local_size_fields
+                        ],
+                        "translated_curve_pairs": [
+                            item.model_copy(
+                                update={
+                                    "translation": tuple(
+                                        _scaled(value, length_factor) for value in item.translation
+                                    )
+                                }
+                            )
+                            for item in model.mesh.translated_curve_pairs
                         ],
                     }
                 ),
@@ -135,7 +169,7 @@ def _load_factor(load_type: LoadType, length_factor: float, force_factor: float)
         return force_factor * (length_factor if load_type is LoadType.MOMENT else 1.0)
     if load_type is LoadType.LINE_LOAD:
         return force_factor / length_factor
-    if load_type is LoadType.PRESSURE:
+    if load_type in {LoadType.PRESSURE, LoadType.NORMAL_PRESSURE}:
         return force_factor / length_factor**2
     if load_type is LoadType.DISPLACEMENT:
         return length_factor
@@ -288,6 +322,20 @@ class LoadStepSpec(BaseModel):
     output_interval: int = Field(default=1, ge=1, le=1_000_000)
     result_fields: list[str] = Field(default_factory=list)
 
+    @property
+    def output_count(self) -> int:
+        """求解输出包含间隔对应的增量和必需的最后一个增量。"""
+
+        return (self.increments + self.output_interval - 1) // self.output_interval
+
+    def output_increments(self) -> tuple[int, ...]:
+        """返回应保存的解帧增量编号，不包含初始帧。"""
+
+        return (
+            *range(self.output_interval, self.increments, self.output_interval),
+            self.increments,
+        )
+
     @model_validator(mode="after")
     def _step_numbers_and_outputs_must_be_valid(self) -> "LoadStepSpec":
         if not math.isfinite(self.load_scale):
@@ -303,6 +351,15 @@ class LoadStepSpec(BaseModel):
         if len(set(self.result_fields)) != len(self.result_fields):
             raise ValueError("load_steps.result_fields 不能包含重复名称。")
         return self
+
+
+def validate_load_step_order(steps: Sequence[LoadStepSpec]) -> None:
+    """分析步名称唯一，原生求解器步序从 1 开始连续编号。"""
+
+    if len({step.step_id for step in steps}) != len(steps):
+        raise ValueError("案例分析步 step_id 必须唯一。")
+    if sorted(step.sequence for step in steps) != list(range(1, len(steps) + 1)):
+        raise ValueError("案例分析步 sequence 必须从 1 开始连续编号。")
 
 
 class RequestProvenance(BaseModel):
@@ -369,12 +426,7 @@ class SimulationCase(BaseModel):
         return self
 
     def _validate_load_steps_and_results(self) -> None:
-        step_ids = [step.step_id for step in self.load_steps]
-        if len(set(step_ids)) != len(step_ids):
-            raise ValueError("案例分析步 step_id 必须唯一。")
-        sequences = [step.sequence for step in self.load_steps]
-        if sorted(sequences) != list(range(1, len(sequences) + 1)):
-            raise ValueError("案例分析步 sequence 必须从 1 开始连续编号。")
+        validate_load_step_order(self.load_steps)
         result_names = [field.name for field in self.result_fields]
         if len(set(result_names)) != len(result_names):
             raise ValueError("案例结果字段 name 必须唯一。")
@@ -520,7 +572,11 @@ class SimulationCase(BaseModel):
                 ),
                 "material": Provenance(
                     source=provenance_source,
-                    reference="ModelParams.material",
+                    reference=(
+                        "ModelParams.cad_partition.materials"
+                        if model.cad_partition is not None
+                        else "ModelParams.material"
+                    ),
                     confidence=provenance_confidence,
                 ),
                 "loads": Provenance(
@@ -555,6 +611,11 @@ class SimulationCase(BaseModel):
                 "当前 ModelParams 兼容转换器无法表达案例分析步：" + "；".join(projection_blockers)
             )
 
+        return self._canonical_model()
+
+    def _canonical_model(self) -> ModelParams:
+        """给兼容入口和单步投影提供相同的单位、坐标与区域契约。"""
+
         model = self.units.to_canonical_model(self.model)
         metadata = dict(model.metadata)
         metadata.setdefault("case_schema_version", self.schema_version)
@@ -570,9 +631,7 @@ class SimulationCase(BaseModel):
             }
         )
         metadata.setdefault("coordinate_system", self.coordinate_system.model_dump(mode="json"))
-        metadata.setdefault(
-            "canonical_coordinate_system", canonical_coordinate.model_dump(mode="json")
-        )
+        metadata["canonical_coordinate_system"] = canonical_coordinate.model_dump(mode="json")
         metadata.setdefault("canonical_unit_system", UnitSystem().model_dump(mode="json"))
         if self.request is not None:
             metadata.setdefault("request_provenance", self.request.model_dump(mode="json"))
@@ -608,18 +667,12 @@ class SimulationCase(BaseModel):
             raise ValueError("分析步类型与案例 ModelParams.analysis.type 不一致。")
         if step.nlgeom != self.model.analysis.nlgeom:
             raise ValueError("分析步几何非线性与案例 ModelParams.analysis.nlgeom 不一致。")
-        model = self.units.to_canonical_model(self.model)
+        model = self._canonical_model()
         loads = [
             load.model_copy(update={"magnitude": load.magnitude * step.load_scale})
             for load in model.loads
         ]
-        metadata = dict(model.metadata)
-        metadata["case_schema_version"] = self.schema_version
-        metadata["case_regions"] = {
-            name: region.model_dump(mode="json") for name, region in sorted(self.regions.items())
-        }
-        metadata["load_step"] = step.model_dump(mode="json")
-        metadata["result_fields"] = [field.model_dump(mode="json") for field in self.result_fields]
+        metadata = {**model.metadata, "load_step": step.model_dump(mode="json")}
         return model.model_copy(
             update={
                 "loads": loads,
@@ -798,7 +851,7 @@ def _region_spec_from_model_metadata(
                         region_name, "cad.region_candidates 零件归属与拓扑摘要不一致"
                     )
             stable_id = (
-                normalized_ids[0] if len(normalized_ids) == 1 else _topology_set_id(normalized_ids)
+                normalized_ids[0] if len(normalized_ids) == 1 else topology_set_id(normalized_ids)
             )
             return RegionSpec(
                 name=region_name,
@@ -837,7 +890,7 @@ def _region_spec_from_model_metadata(
             return RegionSpec(
                 name=region_name,
                 kind="topology",
-                stable_id=_topology_set_id(edge_ids),
+                stable_id=topology_set_id(edge_ids),
                 topology_ids=sorted(set(edge_ids)),
                 part_ids=part_ids,
                 provenance=Provenance(
@@ -858,7 +911,9 @@ def _unresolved_region_spec(region_name: str, reason: str) -> RegionSpec:
     )
 
 
-def _topology_set_id(topology_ids: list[str]) -> str:
+def topology_set_id(topology_ids: Iterable[str]) -> str:
+    """由一组拓扑实体 ID 生成与顺序无关的区域 ID。"""
+
     payload = "\n".join(sorted(set(topology_ids))).encode("utf-8")
     return "topology-set-" + hashlib.sha256(payload).hexdigest()[:32]
 

@@ -9,6 +9,7 @@ import type {
 } from "../types";
 import { NODE_ORDER, STAGES } from "./constants";
 import { formatEventTime } from "./format";
+import { solverLabel } from "./labels";
 import type { StageRow } from "./uiTypes";
 
 export function buildStageRows(
@@ -16,10 +17,18 @@ export function buildStageRows(
   running: boolean,
   job: StudioJobResponse | null
 ): StageRow[] {
+  // 流程是作业级视图。没有后端执行记录时显示阶段职责。
+  const solvers = new Set<string>();
+  for (const task of result?.summary.tasks ?? []) {
+    const name = solverLabel(task.solver_result?.solver);
+    if (name) solvers.add(name);
+  }
+  const solverCaption = [...solvers].join(" · ");
   return STAGES.map((stage) => {
     const event = latestStageEvent(stage.key, job);
     return {
       ...stage,
+      caption: stage.key === "solver" && solverCaption ? solverCaption : stage.caption,
       state: stageState(stage.key, result, running, job, event),
       eventMessage: event?.message ?? "",
       eventTime: event ? formatEventTime(event.timestamp) : ""
@@ -87,9 +96,6 @@ export function normalizeErrorNode(error?: TaskError | null): StageKey | null {
   const node = error?.node;
   if (!node) {
     return null;
-  }
-  if (node === "postproc") {
-    return "postproc";
   }
   if (NODE_ORDER.includes(node as StageKey)) {
     return node as StageKey;

@@ -9,7 +9,13 @@ from typing import Any
 from mechagent.config import MechAgentConfig
 from mechagent.orchestrator.llm_advisor import AgentLLMAdvisor, AgentLLMTrace
 from mechagent.orchestrator.llm_payload import advisory_payload
-from mechagent.orchestrator.models import SolverRunSummary, TaskRunRecord
+from mechagent.orchestrator.models import (
+    ReferenceEvaluation,
+    SolverRunSummary,
+    TaskRunRecord,
+    VerificationStatus,
+    public_solver_values,
+)
 from mechagent.redaction import redact_sensitive_text
 
 
@@ -69,7 +75,7 @@ class ReporterAgent:
         reporter_trace = self.advisor.complete(
             "ReporterAgent",
             "基于有限元求解结果生成工程解释性报告",
-            advisory_payload(_strip_llm_trace_context(_report_context(records))),
+            lambda: advisory_payload(_strip_llm_trace_context(_report_context(records))),
             (
                 "只输出 JSON 对象，字段包括 executive_summary、result_interpretation、"
                 "mesh_and_solver_assessment、boundary_load_interpretation、limitations、"
@@ -83,22 +89,24 @@ class ReporterAgent:
             "",
             "## 任务摘要",
             "",
-            "| 任务 | 算例 | 物理量 | 计算值 | 参考值 | 相对误差 | 阈值 | 状态 |",
-            "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+            "| 任务 | 算例 | 分析步 | 物理量 | 计算值 | 参考值 | "
+            "参考误差 | 阈值 | 求解 | 案例评价 |",
+            "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |",
         ]
         for record in records:
             result = record.solver_result
             status = _status_label(result)
+            execution = "完成" if result.success else "失败"
             case_label = _escape_table_text(_record_case_label(record))
             raw_quantity = result.quantity
             quantity = _escape_table_text(_format_quantity(raw_quantity, result.unit))
             value = _format_optional_number(_reported_value(result, raw_quantity))
             reference = _format_optional_number(result.reference)
-            relative_error = _format_optional_percent(result.relative_error, precision=4)
-            tolerance = _format_optional_percent(result.tolerance, precision=2)
+            error, tolerance = _reference_check_values(result)
             lines.append(
-                f"| {_escape_table_text(record.task.task_id)} | {case_label} | {quantity} | "
-                f"{value} | {reference} | {relative_error} | {tolerance} | {status} |"
+                f"| {_escape_table_text(record.task.task_id)} | {case_label} | "
+                f"{_escape_table_text(result.verification_step or '—')} | {quantity} | "
+                f"{value} | {reference} | {error} | {tolerance} | {execution} | {status} |"
             )
 
         lines.extend(["", "## 工程解读", ""])
@@ -164,10 +172,20 @@ def _report_context(records: list[TaskRunRecord]) -> dict[str, object]:
 
 def _record_report_context(record: TaskRunRecord) -> dict[str, object]:
     model_params = record.model_params
+    partition = model_params.cad_partition if model_params is not None else None
     return {
         "task": record.task.model_dump(mode="json", exclude={"planner_llm_trace"}),
         "geometry": _model_dump(model_params.geometry) if model_params is not None else None,
-        "material": _model_dump(model_params.material) if model_params is not None else None,
+        "material": (
+            {
+                part: _model_dump(material)
+                for part, material in partition.materials_by_part(model_params.material).items()
+            }
+            if model_params is not None and partition is not None
+            else _model_dump(model_params.material)
+            if model_params is not None
+            else None
+        ),
         "loads": [_model_dump(load) for load in model_params.loads]
         if model_params is not None
         else [],
@@ -177,10 +195,15 @@ def _record_report_context(record: TaskRunRecord) -> dict[str, object]:
         "analysis": _model_dump(model_params.analysis) if model_params is not None else None,
         "mesh_spec": _model_dump(model_params.mesh) if model_params is not None else None,
         "mesh_result": _model_dump(record.mesh_result),
-        "solver_result": _model_dump(
-            record.solver_result,
-            exclude={"solver_llm_trace", "output_files", "mesh_file"},
-        ),
+        "solver_result": {
+            **record.solver_result.model_dump(
+                mode="json", exclude={"solver_llm_trace", "output_files", "mesh_file", "values"}
+            ),
+            # 密集场与连接由归档保存，审阅只使用工程摘要。
+            "values": public_solver_values(
+                record.solver_result.values, include_solver_fields=False
+            ),
+        },
         "post_summary": _model_dump(
             record.post_summary,
             exclude={"postproc_llm_trace", "analyst_llm_trace"},
@@ -286,6 +309,42 @@ def _append_engineering_interpretation(lines: list[str], record: TaskRunRecord) 
     for item in _engineering_interpretation_items(record):
         lines.append(f"- {item}")
     lines.append("")
+    _append_step_evaluations(lines, record.solver_result)
+
+
+def _append_step_evaluations(lines: list[str], result: SolverRunSummary) -> None:
+    """逐步表格的行与原生结束解帧一一对应。"""
+
+    if not result.step_evaluations:
+        return
+    lines.extend(
+        (
+            "分析步校核",
+            "",
+            "| 分析步 | 增量 | 累计时间 | 计算值 | 参考值 | 误差 / 阈值 | 参考解 | 反力平衡 |",
+            "| --- | ---: | ---: | ---: | ---: | --- | --- | --- |",
+        )
+    )
+    for step in result.step_evaluations:
+        error, tolerance = _reference_check_values(step)
+        value = _measurement_text(step.predicted, step.unit)
+        reference = _measurement_text(step.reference, step.unit)
+        reference_status = _verification_label(step.verification_status)
+        if step.reference_reason:
+            reference_status += f"：{redact_sensitive_text(step.reference_reason)}"
+        equilibrium = step.equilibrium
+        balance = _verification_label(equilibrium.status)
+        if equilibrium.max_absolute_error is not None:
+            balance += f"（残差 {_format_optional_number(equilibrium.max_absolute_error)} N）"
+        if equilibrium.reason:
+            balance += f"：{redact_sensitive_text(equilibrium.reason)}"
+        lines.append(
+            f"| {step.sequence}. `{_escape_table_text(step.step_id)}` | {step.increment} | "
+            f"{_format_optional_number(step.total_time)} | {value} | {reference} | "
+            f"{error} / {tolerance} | {_escape_table_text(reference_status)} | "
+            f"{_escape_table_text(balance)} |"
+        )
+    lines.append("")
 
 
 def _engineering_interpretation_items(record: TaskRunRecord) -> list[str]:
@@ -293,28 +352,12 @@ def _engineering_interpretation_items(record: TaskRunRecord) -> list[str]:
     model_params = record.model_params
     items: list[str] = []
 
-    primary_value = _format_optional_number(_reported_value(result, result.quantity))
-    quantity = _format_quantity(result.quantity, result.unit)
-    status = _status_label(result)
-    if record.analysis_text:
-        items.append(redact_sensitive_text(record.analysis_text))
-    else:
-        items.append(
-            f"结果结论：{_record_case_label(record)} 的 `{quantity}` 计算值为 "
-            f"{primary_value}，当前验收状态为{status}。"
-        )
-
-    if result.reference is not None and result.relative_error is not None:
-        items.append(
-            "验收解释：参考值为 "
-            f"{_format_optional_number(result.reference)}，相对误差为 "
-            f"{_format_optional_percent(result.relative_error, precision=4)}，"
-            f"阈值为 {_format_optional_percent(result.tolerance, precision=2)}。"
-        )
-    elif result.verification_status == "unverified":
-        items.append(
-            "验收解释：当前算例未提供解析参考值或验收阈值，报告保留求解结果但标记为未验证。"
-        )
+    if not result.step_evaluations:
+        if record.analysis_text:
+            items.append(redact_sensitive_text(record.analysis_text))
+        elif result.verification_status == "unverified" and result.success:
+            reason = result.reference_reason or "缺少适用的参考解或阈值。"
+            items.append(f"参考解：{redact_sensitive_text(reason)}")
 
     mesh_text = _mesh_interpretation(record)
     if mesh_text:
@@ -328,27 +371,36 @@ def _engineering_interpretation_items(record: TaskRunRecord) -> list[str]:
     if scalar_text:
         items.append(scalar_text)
 
-    equilibrium_text = _equilibrium_interpretation(result)
-    if equilibrium_text:
-        items.append(equilibrium_text)
+    if not result.step_evaluations:
+        equilibrium_text = _equilibrium_interpretation(result)
+        if equilibrium_text:
+            items.append(equilibrium_text)
 
-    items.append(
-        "复核建议：围绕主结果、孔边或约束附近梯度区域进行网格收敛检查，并结合工程允许值或独立参考解确认安全裕度。"
-    )
     return items
 
 
 def _model_interpretation(model_params: Any) -> str:
     geometry = model_params.geometry
-    material = model_params.material
     dimensions = "，".join(
         _dimension_text(name, value) for name, value in geometry.dimensions.items()
     )
+    partition = model_params.cad_partition
+    if partition is not None:
+        by_part = partition.materials_by_part(model_params.material)
+        material_description = "；".join(
+            f"实体 `{part}`：E = {material.E:g} MPa，ν = {material.nu:g}"
+            for part, material in by_part.items()
+        )
+    else:
+        material = model_params.material
+        material_description = (
+            f"材料采用 `{_enum_value(material.type)}`，弹性模量 "
+            f"{_format_optional_number(material.E)} MPa，"
+            f"泊松比 {_format_optional_number(material.nu)}"
+        )
     return (
         f"模型解释：几何类型为 `{_enum_value(geometry.type)}`，主要尺寸为 {dimensions}；"
-        f"材料采用 `{_enum_value(material.type)}`，弹性模量 "
-        f"{_format_optional_number(material.E)} MPa，"
-        f"泊松比 {_format_optional_number(material.nu)}。"
+        f"{material_description}。"
     )
 
 
@@ -403,7 +455,17 @@ def _scalar_interpretation(record: TaskRunRecord) -> str:
     scalars = {
         name: value
         for name, value in record.post_summary.scalars.items()
-        if type(value) in {int, float} and name not in {"predicted", "reference", "success"}
+        if type(value) in {int, float}
+        and name
+        not in {
+            "predicted",
+            "reference",
+            "success",
+            "relative_error",
+            "tolerance",
+            "absolute_error",
+            "absolute_tolerance",
+        }
     }
     if not scalars:
         return ""
@@ -469,15 +531,35 @@ def _reported_value(data: SolverRunSummary, quantity: str) -> float | None:
 def _status_label(result: SolverRunSummary) -> str:
     if not result.success:
         return "失败"
-    if result.verification_status == "passed":
-        return "通过"
-    if result.verification_status == "failed":
-        return "失败"
-    return "未验证"
+    if result.case_verification_status is None and result.verification_step is not None:
+        return "未通过" if result.verification_status == "failed" else "未验证"
+    return _verification_label(result.case_verification_status or result.verification_status)
+
+
+def _verification_label(status: VerificationStatus) -> str:
+    return {"passed": "通过", "failed": "未通过", "unverified": "未验证"}[status]
+
+
+def _measurement_text(value: float | None, unit: str) -> str:
+    return "—" if value is None else _escape_table_text(f"{value:.6g} {unit}".strip())
 
 
 def _format_quantity(quantity: str, unit: str) -> str:
     return f"{quantity} ({unit})" if unit else quantity
+
+
+def _reference_check_values(result: ReferenceEvaluation) -> tuple[str, str]:
+    """误差和阈值必须使用同一种度量。"""
+
+    if result.absolute_error is not None and result.absolute_tolerance is not None:
+        return (
+            _format_quantity(_format_optional_number(result.absolute_error), result.unit),
+            _format_quantity(_format_optional_number(result.absolute_tolerance), result.unit),
+        )
+    return (
+        _format_optional_percent(result.relative_error, precision=4),
+        _format_optional_percent(result.tolerance, precision=2),
+    )
 
 
 def _format_optional_number(value: float | None) -> str:

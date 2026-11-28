@@ -5,12 +5,39 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from mechagent.core.cad_mesh import (
+    CADStaticBoundaries,
+    is_cad_solid_model,
+    native_node_matches,
+    prepare_cad_static,
+)
 from mechagent.core.exceptions import SolverError
-from mechagent.core.models import LoadStepSpec, ResultFieldSpec, SimulationCase
+from mechagent.core.integration_points import (
+    GLOBAL_CARTESIAN,
+    POINT_COORDINATES,
+    POINT_FIELD_UNITS,
+    TENSOR_AXES,
+    canonical_point_tensor,
+    finite_value,
+    integration_point_field,
+    point_coordinate_rows,
+    tensor_axes,
+)
+from mechagent.core.models import (
+    AnalysisType,
+    ElementType,
+    LoadStepSpec,
+    ResultFieldSpec,
+    SimulationCase,
+)
+from mechagent.core.models.geometry import CAD_TETRAHEDRA
+from mechagent.core.models.params import STRUCTURED_LAYOUT_FIELDS
+from mechagent.core.tetrahedral import Vec3, tetrahedron_integration_points, tetrahedron_point
 
 _QUANTITY_ALIASES = {
     "U": "displacement",
@@ -27,11 +54,16 @@ _QUANTITY_ALIASES = {
     "REACTION_FORCE": "reaction_force",
     "ENER": "energy",
     "ENERGY": "energy",
+    "COORD": "coordinates",
+    "COORDINATES": "coordinates",
 }
 _COMPONENT_INDEX = {
     "ux": 0,
     "uy": 1,
     "uz": 2,
+    "x": 0,
+    "y": 1,
+    "z": 2,
     "u1": 0,
     "u2": 1,
     "u3": 2,
@@ -51,6 +83,16 @@ _COMPONENT_INDEX = {
     "rf2": 1,
     "rf3": 2,
 }
+
+
+@dataclass(frozen=True)
+class CaseEndFrame:
+    """案例分析步的原生结束解帧及其身份。"""
+
+    step: LoadStepSpec
+    increment: int
+    total_time: float | None
+    fields: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -78,19 +120,47 @@ class _FieldMapping:
         return self.target_count > 0 and self.mapped_count == self.target_count
 
 
-def attach_case_result_fields(extracted: dict[str, Any], case: SimulationCase) -> dict[str, Any]:
+def global_internal_energy(fields: Mapping[str, Any]) -> float | None:
+    """读取 FRD/DAT 或 ODB 的全模型总内能（N·mm）。"""
+
+    field = fields.get("energy")
+    if not isinstance(field, Mapping) or field.get("unit") != "N*mm":
+        return None
+    values = field.get("values")
+    if not isinstance(values, Mapping):
+        return None
+    recorded = [values[key] for key in ("internal_energy", "ALLIE") if key in values]
+    if not recorded or not all(
+        isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+        for value in recorded
+    ):
+        return None
+    if len(recorded) > 1 and recorded[0] != recorded[1]:
+        return None
+    return float(recorded[0])
+
+
+def attach_case_result_fields(
+    extracted: dict[str, Any],
+    case: SimulationCase,
+    *,
+    input_mesh_sha256: str | None = None,
+    output_schedule_time_rtol: float | None = None,
+) -> dict[str, Any]:
     """按案例字段契约生成请求字段，并保留每个输出步的字段场。
 
     适配器提供原始求解器字段；本函数只做确定性的字段别名、分量和不变量
     计算，不改变原始场值。缺失的必需字段会使作业失败，避免界面展示不完整
-    的“成功”结果。
+    的“成功”结果。单增量静力适配器提供时间读取公差时，逐步校验初始与结束解帧。
     """
 
-    # The case fingerprint travels with every adapter result.  A backend
-    # comparison can therefore reject results produced from different input
-    # contracts before it compares numerical fields.
+    # 先核对求解输入身份，再对照各后端结果字段。
     extracted["case_digest"] = compute_case_digest(case)
-    extracted["physical_case_digest"] = compute_physical_case_digest(case)
+    extracted["physical_case_digest"] = compute_physical_case_digest(
+        case, input_mesh_sha256=input_mesh_sha256
+    )
+    if input_mesh_sha256 is not None:
+        extracted["input_mesh_sha256"] = input_mesh_sha256
     extracted["case_schema_version"] = case.schema_version
     extracted["case_id"] = case.case_id or case.model.case_id
     extracted["units"] = case.units.model_dump(mode="json")
@@ -101,134 +171,45 @@ def attach_case_result_fields(extracted: dict[str, Any], case: SimulationCase) -
         raise SolverError("结果中的 mesh_digest 与节点/单元拓扑不一致。")
     if mesh_digest is not None:
         extracted["mesh_digest"] = mesh_digest
+    steps = sorted(case.load_steps, key=lambda step: step.sequence)
+    extracted["load_steps"] = [step.model_dump(mode="json") for step in steps]
+    extracted["result_fields"] = [field.model_dump(mode="json") for field in case.result_fields]
+    extracted["step_count"] = len(steps)
+    history = _case_step_history(case, extracted.get("field_history"))
+    if output_schedule_time_rtol is not None:
+        _validate_output_schedule(case, history, time_rtol=output_schedule_time_rtol)
+    _attach_cad_sampling_contract(extracted, case, history)
 
     raw_fields = extracted.get("fields")
     if not isinstance(raw_fields, Mapping):
         raw_fields = {}
     requested = _select_fields(raw_fields, case.result_fields)
-    history = extracted.get("field_history")
     step_results: list[dict[str, Any]] = []
-    if isinstance(history, list):
-        named_groups: dict[str, list[dict[str, Any]]] = {}
-        for frame in history:
-            if isinstance(frame, Mapping) and isinstance(frame.get("step_name"), str):
-                named_groups.setdefault(str(frame["step_name"]), []).append(dict(frame))
-        if named_groups:
-            ordered_steps = sorted(case.load_steps, key=lambda item: item.sequence)
-            ordered_names = [step.step_id for step in ordered_steps if step.step_id in named_groups]
-            ordered_names.extend(
-                sorted(step_name for step_name in named_groups if step_name not in ordered_names)
-            )
-            for index, step_name in enumerate(ordered_names):
-                frames = named_groups[step_name]
-                step = next((item for item in ordered_steps if item.step_id == step_name), None)
-                if step is None and index < len(ordered_steps):
-                    step = ordered_steps[index]
-                specs = _step_result_specs(case, step)
-                fields_frames = [
-                    _select_fields(
-                        {
-                            key: value
-                            for key, value in frame.items()
-                            if key in _QUANTITY_ALIASES.values()
-                        },
-                        specs,
-                        required=True,
-                    )
-                    for frame in frames
-                ]
-                payload: dict[str, Any] = {
-                    "step_name": step_name,
-                    "frames": [
-                        {
-                            "frame_index": frame.get("frame_index"),
-                            "frame_role": frame.get("frame_role"),
-                            "fields": selected,
-                        }
-                        for frame, selected in zip(frames, fields_frames, strict=True)
-                    ],
-                    "fields": fields_frames[-1] if fields_frames else {},
-                }
-                if step is not None:
-                    payload.update(
-                        {
-                            "step_id": step.step_id,
-                            "sequence": step.sequence,
-                        }
-                    )
-                step_results.append(payload)
-        ordinal_groups: dict[int, list[dict[str, Any]]] = {}
-        if not named_groups:
-            for frame in history:
-                if isinstance(frame, Mapping) and isinstance(frame.get("step_index"), int):
-                    ordinal_groups.setdefault(int(frame["step_index"]), []).append(dict(frame))
-        if ordinal_groups:
-            ordered_steps = sorted(case.load_steps, key=lambda item: item.sequence)
-            for index, (step_number, frames) in enumerate(sorted(ordinal_groups.items())):
-                step = next(
-                    (item for item in ordered_steps if item.sequence == step_number),
-                    ordered_steps[index] if index < len(ordered_steps) else None,
-                )
-                specs = _step_result_specs(case, step)
-                fields_frames = [
-                    _select_fields(
-                        {
-                            key: value
-                            for key, value in frame.items()
-                            if key in _QUANTITY_ALIASES.values()
-                        },
-                        specs,
-                        required=True,
-                    )
-                    for frame in frames
-                ]
-                payload = {
-                    "step_index": step_number,
-                    "frames": [
-                        {
-                            "frame_index": frame.get("frame_index", frame_index),
-                            "frame_role": frame.get("frame_role"),
-                            "fields": selected,
-                        }
-                        for frame_index, (frame, selected) in enumerate(
-                            zip(frames, fields_frames, strict=True)
-                        )
-                    ],
-                    "fields": fields_frames[-1] if fields_frames else {},
-                }
-                if step is not None:
-                    payload.update({"step_id": step.step_id, "sequence": step.sequence})
-                step_results.append(payload)
-        for index, frame in enumerate(history):
-            if named_groups or ordinal_groups:
-                break
-            if not isinstance(frame, Mapping):
-                continue
-            frame_fields = {
-                key: value for key, value in frame.items() if key in _QUANTITY_ALIASES.values()
+    for step, frames in history:
+        # 初始帧描述求解前的状态，不能作为分析步完成的依据。
+        if frames[-1].get("frame_role") == "initial":
+            raise SolverError(f"分析步 {step.step_id} 缺少结束解帧。")
+        specs = _step_result_specs(case, step)
+        selected_frames = [
+            {
+                **_frame_identity(frame),
+                "fields": _select_fields(
+                    _native_frame_fields(frame),
+                    specs,
+                    required=frame.get("frame_role") != "initial",
+                ),
             }
-            if index < len(case.load_steps):
-                step = case.load_steps[index]
-                selected = _select_fields(
-                    frame_fields,
-                    _step_result_specs(case, step),
-                    required=True,
-                )
-                step_results.append(
-                    {
-                        "step_id": step.step_id,
-                        "sequence": step.sequence,
-                        "fields": selected,
-                    }
-                )
-            else:
-                selected = _select_fields(frame_fields, case.result_fields, required=False)
-            if index >= len(case.load_steps) and selected:
-                step_results.append({"step_index": index + 1, "fields": selected})
+            for frame in frames
+        ]
+        step_results.append(
+            {
+                **_step_identity(step, frames),
+                "frames": selected_frames,
+                "fields": selected_frames[-1]["fields"],
+            }
+        )
     if not step_results and len(case.load_steps) == 1:
-        # A backend may expose only a final field map for a single-step run.
-        # Keep the result contract complete without inventing additional
-        # frames; multi-step runs are required to expose every declared step.
+        # 只有一步的后端可以提供最终场；不为兼容输入补造帧。
         step = case.load_steps[0]
         step_results = [
             {
@@ -241,18 +222,11 @@ def attach_case_result_fields(extracted: dict[str, Any], case: SimulationCase) -
                 ),
             }
         ]
-    if len(case.load_steps) > 1:
-        expected = {step.step_id for step in case.load_steps}
-        actual = {
-            str(item.get("step_id"))
-            for item in step_results
-            if isinstance(item, Mapping) and item.get("step_id") is not None
-        }
-        if len(step_results) != len(case.load_steps) or actual != expected:
-            raise SolverError(
-                "多步结果缺少完整分析步字段："
-                f"需要 {len(case.load_steps)} 步，实际 {len(step_results)} 步。"
-            )
+    if len(step_results) != len(case.load_steps):
+        raise SolverError(
+            "多步结果缺少完整分析步字段："
+            f"需要 {len(case.load_steps)} 步，实际 {len(step_results)} 步。"
+        )
     extracted["requested_fields"] = requested
     extracted["step_results"] = step_results
     # ``result_steps`` is the stable name for the selected, per-step contract;
@@ -268,19 +242,42 @@ def compute_case_digest(case: SimulationCase) -> str:
     由完全相同的 ``SimulationCase`` 契约生成。
     """
 
-    return _digest_payload(case.model_dump(mode="json"))
+    return _digest_payload(_digest_case_payload(case))
 
 
-def compute_physical_case_digest(case: SimulationCase) -> str:
+def compute_physical_case_digest(
+    case: SimulationCase, *, input_mesh_sha256: str | None = None
+) -> str:
     """计算与后端原生结果位置无关的物理案例指纹。
 
     指纹包含几何、材料、载荷、边界、网格、分析步、求解控制、单位、坐标、
     区域和案例 schema。``request``、``provenance`` 以及案例标识属于来源和
     归档元数据，不参与物理身份；结果字段保留其物理量、选择器、单位和
-    必需性，但排除仅由后端输出位置决定的 ``location``。
+    必需性，但排除仅由后端输出位置决定的 ``location``。适配器提供实际编译
+    的网格摘要时，以网格内容替代路径；CAD 源文件已有内容摘要时，运行目录中的
+    副本路径也不参与物理身份。未提供网格摘要时，按案例原有路径计算。
     """
 
-    payload = case.model_dump(mode="json")
+    payload = _physical_case_payload(case)
+    if input_mesh_sha256 is not None:
+        if case.model.mesh_file is None or not re.fullmatch(r"[0-9a-f]{64}", input_mesh_sha256):
+            raise ValueError("输入网格摘要必须与案例网格文件对应，且为有效的 SHA-256。")
+        model = payload["model"]
+        model["mesh_file"] = None
+        cad = model["metadata"].get("cad_geometry")
+        if isinstance(cad, dict):
+            source_digest = cad.get("source_sha256")
+            if isinstance(source_digest, str) and re.fullmatch(r"[0-9a-f]{64}", source_digest):
+                cad.pop("source_path", None)
+                artifact = cad.get("artifact")
+                if isinstance(artifact, dict) and artifact.get("source_sha256") == source_digest:
+                    artifact.pop("source_path", None)
+        payload["input_mesh_sha256"] = input_mesh_sha256
+    return _digest_payload(payload)
+
+
+def _physical_case_payload(case: SimulationCase) -> dict[str, Any]:
+    payload = _digest_case_payload(case)
     payload.pop("request", None)
     payload.pop("provenance", None)
     payload.pop("case_id", None)
@@ -294,7 +291,190 @@ def compute_physical_case_digest(case: SimulationCase) -> str:
             for field in result_fields
             if isinstance(field, dict)
         ]
-    return _digest_payload(payload)
+    return payload
+
+
+def compute_cad_continuum_digest(case: SimulationCase) -> str | None:
+    """计算同族网格共同点记录使用的 CAD 模型摘要。"""
+
+    digests = _cad_sampling_identities(case)
+    return digests[0] if digests is not None else None
+
+
+def compute_cad_physics_digest(case: SimulationCase) -> str | None:
+    """标识四面体离散方式之外的 CAD 线弹性静力输入。"""
+
+    digests = _cad_sampling_identities(case)
+    return digests[1] if digests is not None else None
+
+
+def _cad_sampling_identities(case: SimulationCase) -> tuple[str, str] | None:
+    model = case.model
+    cad = model.metadata.get("cad_geometry")
+    if (
+        not is_cad_solid_model(model)
+        or model.mesh.element_type not in CAD_TETRAHEDRA
+        or model.analysis.type is not AnalysisType.STATIC
+        or model.analysis.nlgeom
+        or not isinstance(cad, dict)
+    ):
+        return None
+    source, topology = cad.get("source_sha256"), cad.get("topology_digest")
+    if not all(
+        isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+        for value in (source, topology)
+    ):
+        return None
+
+    payload = _physical_case_payload(case)
+    physical_model = payload["model"]
+    # 网格文件与尺寸控制不参与连续模型身份。文件路径由 CAD 内容指纹取代。
+    physical_model.pop("mesh_file")
+    physical_model["mesh"].pop("seed_size")
+    physical_model["mesh"].pop("local_size_fields")
+    physical_model["mesh"].pop("translated_curve_pairs", None)
+    physical_model["metadata"]["cad_geometry"] = {
+        "source_sha256": source,
+        "topology_digest": topology,
+    }
+    for region in payload["regions"].values():
+        region.pop("provenance")
+    # 同族摘要保留单元类型，按该摘要归档的结果可直接复算。
+    scope = f"cad-{model.mesh.element_type.value.lower()}-linear-static-v1"
+    continuum = _digest_payload({"scope": scope, "case": payload})
+    # 跨族摘要同时承认不同几何阶次；材料、区域与载荷仍由同一案例定义。
+    physical_model.pop("mesh")
+    payload["load_steps"].sort(key=lambda step: step["sequence"])
+    physics = _digest_payload({"scope": "cad-tetrahedral-linear-static-v1", "case": payload})
+    return continuum, physics
+
+
+def compute_cad_sampling_digest(result: Mapping[str, Any]) -> str:
+    """绑定连续模型、已执行网格及各单元的分区身份。"""
+
+    keys: tuple[str, ...] = (
+        "cad_continuum_digest",
+        "cad_mesh_sha256",
+        "mesh_digest",
+        "cad_element_parts",
+    )
+    if "cad_physics_digest" in result:
+        keys += ("cad_physics_digest", "physical_case_digest", "load_steps")
+    return _digest_payload({key: result.get(key) for key in keys})
+
+
+def validate_cad_result_mesh(extracted: Mapping[str, Any], bound: CADStaticBoundaries) -> None:
+    """核对原生节点、有序单元连接、单元族及已附加的材料分区归属。"""
+
+    coordinates = _normalise_coordinates(extracted.get("nodes"))
+    expected_elements = {
+        str(label): tuple(map(str, nodes)) for label, nodes in bound.elements.items()
+    }
+    if (
+        extracted.get("cad_mesh_sha256") != bound.mesh_sha256
+        or _normalise_elements(extracted.get("elements")) != expected_elements
+        or set(coordinates) != {str(label) for label in bound.nodes}
+        or any(
+            not native_node_matches(point, coordinates[str(label)])
+            for label, point in bound.nodes.items()
+        )
+        or extracted.get("element_types")
+        != dict.fromkeys(expected_elements, bound.element_type.value)
+        or (
+            "cad_element_parts" in extracted
+            and extracted["cad_element_parts"]
+            != {str(label): part for label, part in bound.element_parts.items()}
+        )
+    ):
+        raise SolverError("CAD 结果的节点、单元、材料分区或网格指纹与求解输入不一致。")
+
+
+def _attach_cad_sampling_contract(
+    extracted: dict[str, Any],
+    case: SimulationCase,
+    history: list[tuple[LoadStepSpec, list[dict[str, Any]]]],
+) -> None:
+    if not is_cad_solid_model(case.model):
+        return
+    if extracted.get("cad_mesh_sha256") is None:
+        if case.model.mesh.element_type is ElementType.C3D10:
+            raise SolverError("CAD 二次四面体结果缺少求解网格指纹。")
+        return
+    identities = _cad_sampling_identities(case)
+    if identities is None or not case.load_steps or extracted.get("mesh_digest") is None:
+        raise SolverError("CAD 结果缺少连续模型或网格指纹。")
+    try:
+        bound = prepare_cad_static(case.to_step_model_params(case.load_steps[0].step_id))
+    except (OSError, ValueError) as exc:
+        raise SolverError(f"无法核对结果对应的 CAD 网格：{exc}") from exc
+    validate_cad_result_mesh(extracted, bound)
+    if bound.element_type is ElementType.C3D10:
+        points = {
+            f"{element}@ip{number}": tetrahedron_point(cell, barycentric)
+            for element, connectivity in bound.elements.items()
+            for cell in ([bound.nodes[label] for label in connectivity],)
+            for number, barycentric in enumerate(tetrahedron_integration_points(10), start=1)
+        }
+        if not history:
+            raise SolverError("CAD 二次四面体结果缺少求解帧。")
+        for step, frames in history:
+            solution_frames = [frame for frame in frames if frame.get("frame_role") != "initial"]
+            if not solution_frames:
+                raise SolverError(f"分析步 {step.step_id} 缺少求解帧。")
+            for frame in solution_frames:
+                _validate_quadratic_point_fields(_native_frame_fields(frame), points, step.step_id)
+    extracted["cad_continuum_digest"], extracted["cad_physics_digest"] = identities
+    extracted["cad_element_parts"] = {
+        str(label): part for label, part in bound.element_parts.items()
+    }
+    extracted["cad_sampling_digest"] = compute_cad_sampling_digest(extracted)
+
+
+def _validate_quadratic_point_fields(
+    fields: Mapping[str, Any], points: dict[str, Vec3], step_id: str
+) -> None:
+    # 计算坐标只核对求解器的 COORD；场和值始终取自同一个原生结果帧。
+    xyz = point_coordinate_rows(fields.get(POINT_COORDINATES))
+    if xyz is None or xyz.keys() != points.keys():
+        raise SolverError(f"分析步 {step_id} 的二次四面体积分点坐标覆盖不完整。")
+    for label, expected in points.items():
+        point = xyz[label]
+        if (
+            not isinstance(point, (list, tuple))
+            or len(point) != 3
+            or not all(finite_value(value) for value in point)
+            or not native_node_matches(expected, (point[0], point[1], point[2]))
+        ):
+            raise SolverError(f"分析步 {step_id} 的积分点 {label} 坐标与二次网格不一致。")
+    for name, unit in POINT_FIELD_UNITS.items():
+        field = integration_point_field(fields, name)
+        values = field.get("values") if field is not None else None
+        if (
+            field is None
+            or field.get("unit") != unit
+            or field.get("basis") != GLOBAL_CARTESIAN
+            or not isinstance(values, Mapping)
+            or values.keys() != points.keys()
+        ):
+            raise SolverError(f"分析步 {step_id} 的 {name} 原生积分点场覆盖或单位无效。")
+        if name == "strain_energy_density":
+            valid = all(finite_value(value) and value >= 0.0 for value in values.values())
+        else:
+            valid = canonical_point_tensor(field, name) is not None
+        if not valid:
+            raise SolverError(f"分析步 {step_id} 的 {name} 原生积分点分量或数值无效。")
+
+
+def _digest_case_payload(case: SimulationCase) -> dict[str, Any]:
+    # 已存档的单材料案例不包含 cad_partition，保持既有摘要可复算。
+    exclude = {"model": {"cad_partition"}} if case.model.cad_partition is None else None
+    payload = case.model_dump(mode="json", exclude=exclude)
+    # 未启用的可选网格参数不改变既有案例的摘要。
+    mesh = payload["model"]["mesh"]
+    for name in ("translated_curve_pairs", *STRUCTURED_LAYOUT_FIELDS):
+        if not mesh[name]:
+            mesh.pop(name)
+    return payload
 
 
 def _digest_payload(payload: Mapping[str, Any]) -> str:
@@ -454,69 +634,167 @@ def _mapped_field_payload(
     return payload
 
 
+def case_end_frames(
+    case: SimulationCase,
+    raw_history: Any,
+    *,
+    output_schedule_time_rtol: float | None = None,
+) -> list[CaseEndFrame]:
+    """按案例身份选择每步的原生结束解帧。"""
+
+    history = _case_step_history(case, raw_history)
+    if output_schedule_time_rtol is not None:
+        _validate_output_schedule(case, history, time_rtol=output_schedule_time_rtol)
+    if len(case.load_steps) == 1 and (not history or history[0][1][-1].get("frame_role") is None):
+        # 只提供最终场或没有帧角色的单步适配器仍使用末步摘要。
+        return []
+    if len(history) != len(case.load_steps):
+        raise SolverError("结果帧历史没有覆盖全部分析步。")
+    result = []
+    for step, frames in history:
+        frame = frames[-1]
+        increment = frame["frame_index"]
+        time = frame.get("total_time")
+        if (
+            frame.get("frame_role") != "solution"
+            or increment < 1
+            or (time is not None and (not finite_value(time) or time <= 0))
+        ):
+            raise SolverError(f"分析步 {step.step_id} 缺少有效的结束解帧。")
+        result.append(CaseEndFrame(step, increment, time, _native_frame_fields(frame)))
+    return result
+
+
+def _case_step_history(
+    case: SimulationCase, history: Any
+) -> list[tuple[LoadStepSpec, list[dict[str, Any]]]]:
+    """按案例标识关联原生帧；无法定位的多步记录不能按列表位置补齐。"""
+
+    if history is None:
+        return []
+    if not isinstance(history, list):
+        raise SolverError("结果帧历史必须是数组。")
+    by_name = {step.step_id: step for step in case.load_steps}
+    by_sequence = {step.sequence: step for step in case.load_steps}
+    groups: dict[int, dict[int, dict[str, Any]]] = {}
+    for frame in history:
+        if not isinstance(frame, Mapping):
+            raise SolverError("结果帧历史包含非对象记录。")
+        name, sequence = frame.get("step_name"), frame.get("step_index")
+        if name is not None:
+            step = by_name.get(name) if isinstance(name, str) else None
+            if (
+                step is not None
+                and sequence is not None
+                and (type(sequence) is not int or sequence != step.sequence)
+            ):
+                raise SolverError(f"结果分析步 {name} 的编号与案例不一致。")
+        elif sequence is not None:
+            step = by_sequence.get(sequence) if type(sequence) is int else None
+        else:
+            step = case.load_steps[0] if len(case.load_steps) == 1 else None
+        if step is None:
+            raise SolverError(f"多步结果缺少完整分析步字段：无法识别分析步 {name or sequence!r}。")
+        frames = groups.setdefault(step.sequence, {})
+        index = frame.get("frame_index", len(frames))
+        if (
+            type(index) is not int
+            or index < 0
+            or index in frames
+            or (frame.get("frame_role") is not None and "frame_index" not in frame)
+        ):
+            raise SolverError(f"分析步 {step.step_id} 的帧标识无效或重复：{index!r}。")
+        role = frame.get("frame_role")
+        if role is not None and role not in ("initial", "solution"):
+            raise SolverError(f"分析步 {step.step_id} 的帧语义无效：{role!r}。")
+        frames[index] = {**frame, "frame_index": index}
+    return [
+        (by_sequence[sequence], [frames[index] for index in sorted(frames)])
+        for sequence, frames in sorted(groups.items())
+    ]
+
+
+def _validate_output_schedule(
+    case: SimulationCase,
+    history: list[tuple[LoadStepSpec, list[dict[str, Any]]]],
+    *,
+    time_rtol: float,
+) -> None:
+    """检查声明的输出增量、末帧及累计伪时间，不插值补齐缺失帧。"""
+
+    if len(history) != len(case.load_steps):
+        raise SolverError("结果帧历史没有覆盖全部分析步。")
+    start = previous = 0.0
+    for step, frames in history:
+        end = start + step.duration
+        expected = [
+            (increment, "solution", start + step.duration * (increment / step.increments))
+            for increment in step.output_increments()
+        ]
+        if frames and frames[0]["frame_index"] == 0:
+            expected.insert(0, (0, "initial", start))
+        if len(frames) != len(expected):
+            raise SolverError(f"分析步 {step.step_id} 缺少声明的输出帧或结束解帧。")
+        for frame, (index, role, time) in zip(frames, expected, strict=True):
+            actual = frame.get("total_time")
+            if (
+                frame["frame_index"] != index
+                or frame.get("frame_role") != role
+                or not finite_value(actual)
+                or not math.isclose(actual, time, rel_tol=time_rtol)
+                or (role == "solution" and actual <= previous)
+            ):
+                raise SolverError(f"分析步 {step.step_id} 的增量、帧角色或累计时间不符合案例。")
+            if role == "solution":
+                previous = float(actual)
+        start = end
+
+
+def _step_identity(step: LoadStepSpec, frames: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "step_id": step.step_id,
+        "sequence": step.sequence,
+        **{key: frames[0][key] for key in ("step_name", "step_index") if key in frames[0]},
+    }
+
+
+def _frame_identity(frame: Mapping[str, Any]) -> dict[str, Any]:
+    return {key: frame[key] for key in ("frame_index", "frame_role", "total_time") if key in frame}
+
+
+def _native_frame_fields(frame: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        name: value
+        for name, value in frame.items()
+        if name in _QUANTITY_ALIASES.values()
+        or name == POINT_COORDINATES
+        or (name.endswith("_ip") and name[:-3] in POINT_FIELD_UNITS)
+    }
+
+
 def _map_history_to_elements(
     extracted: Mapping[str, Any],
     elements: dict[str, tuple[str, ...]],
     case: SimulationCase,
 ) -> list[dict[str, Any]]:
-    history = extracted.get("field_history")
-    if not isinstance(history, list):
-        return []
-    frames_by_step: dict[str, list[tuple[int, Mapping[str, Any]]]] = {}
-    metadata: dict[str, dict[str, Any]] = {}
-    ordered_steps = sorted(case.load_steps, key=lambda item: item.sequence)
-    for index, frame in enumerate(history):
-        if not isinstance(frame, Mapping):
-            continue
-        step_name = frame.get("step_name")
-        step_index = frame.get("step_index")
-        step = None
-        if isinstance(step_name, str):
-            step = next((item for item in ordered_steps if item.step_id == step_name), None)
-            key = step_name
-        elif isinstance(step_index, int):
-            step = next((item for item in ordered_steps if item.sequence == step_index), None)
-            key = f"step-index:{step_index}"
-        else:
-            step = ordered_steps[index] if index < len(ordered_steps) else None
-            key = f"frame:{index}"
-        frames_by_step.setdefault(key, []).append((index, frame))
-        current = metadata.setdefault(key, {})
-        if isinstance(step_name, str):
-            current["step_name"] = step_name
-        if isinstance(step_index, int):
-            current["step_index"] = step_index
-        if step is not None:
-            current.update({"step_id": step.step_id, "sequence": step.sequence})
-
-    def sort_key(item: tuple[str, list[tuple[int, Mapping[str, Any]]]]) -> tuple[int, int, str]:
-        key, frames = item
-        value = metadata[key].get("sequence")
-        return (0 if isinstance(value, int) else 1, value if isinstance(value, int) else 0, key)
-
     result: list[dict[str, Any]] = []
-    for key, frames in sorted(frames_by_step.items(), key=sort_key):
-        item: dict[str, Any] = dict(metadata[key])
-        mapped_frames: list[dict[str, Any]] = []
-        for index, frame in frames:
-            frame_fields = {
-                name: value for name, value in frame.items() if name in _QUANTITY_ALIASES.values()
+    for step, frames in _case_step_history(case, extracted.get("field_history")):
+        mapped_frames = [
+            {
+                **_frame_identity(frame),
+                "mapped_fields": _map_fields_to_elements(
+                    _native_frame_fields(frame), elements, extracted, case
+                ),
             }
-            mapped = _map_fields_to_elements(
-                frame_fields,
-                elements,
-                extracted,
-                case,
-            )
-            mapped_frame: dict[str, Any] = {
-                "frame_index": frame.get("frame_index", index),
-                "frame_role": frame.get("frame_role"),
-                "mapped_fields": mapped,
+            for frame in frames
+        ]
+        result.append(
+            {
+                **_step_identity(step, frames),
+                "frames": mapped_frames,
+                "mapped_fields": mapped_frames[-1]["mapped_fields"],
             }
-            mapped_frames.append(mapped_frame)
-        item["frames"] = mapped_frames
-        item["mapped_fields"] = mapped_frames[-1]["mapped_fields"] if mapped_frames else {}
-        result.append(item)
+        )
     return result
 
 
@@ -711,13 +989,20 @@ def _step_result_specs(case: SimulationCase, step: LoadStepSpec | None) -> list[
     return [by_name[name] for name in step.result_fields if name in by_name]
 
 
+def canonical_result_quantity(quantity: str) -> str:
+    return _QUANTITY_ALIASES.get(quantity.strip().upper(), quantity.strip().lower())
+
+
 def _select_fields(
     fields: Mapping[str, Any], specs: Sequence[ResultFieldSpec], *, required: bool = True
 ) -> dict[str, Any]:
     selected: dict[str, Any] = {}
     for spec in specs:
-        key = _QUANTITY_ALIASES.get(spec.quantity.strip().upper(), spec.quantity.strip().lower())
-        raw = fields.get(key)
+        key = canonical_result_quantity(spec.quantity)
+        point_field = (
+            integration_point_field(fields, key) if spec.location == "integration_point" else None
+        )
+        raw = point_field if point_field is not None else fields.get(key)
         if raw is None:
             if required and spec.required:
                 raise SolverError(f"结果字段 {spec.name} 所需的 {spec.quantity} 场不存在。")
@@ -754,7 +1039,27 @@ def _select_fields(
             if required and spec.required:
                 raise SolverError(f"结果字段 {spec.name} 的 {key} 场没有任何值。")
             continue
+        # 请求场使用统一张量顺序与张量剪应变，原始结果值保持不变。
+        normalised = (
+            canonical_point_tensor(raw, key)
+            if raw_location == "integration_point" and key in {"stress", "strain"}
+            else None
+        )
+        if normalised is not None:
+            raw, values = normalised, normalised["values"]
+        metadata = {
+            name: raw[name]
+            for name in ("basis", "shear_convention", "components")
+            if name in raw and (name != "components" or not (spec.component or spec.invariant))
+        }
+        if (
+            raw_location == "integration_point"
+            and key in {"stress", "strain"}
+            and normalised is None
+        ):
+            metadata.pop("basis", None)
         selected[spec.name] = {
+            **metadata,
             "quantity": spec.quantity,
             "location": raw.get("location", spec.location),
             "unit": requested_unit or raw_unit,
@@ -801,7 +1106,9 @@ def _select_value(value: Any, spec: ResultFieldSpec, quantity: str) -> float | l
         return scalar if spec.component or spec.invariant else scalar
     vector = [float(item) for item in value]
     if spec.component:
-        index = _COMPONENT_INDEX.get(spec.component.strip().lower())
+        component = spec.component.strip().lower()
+        axes = tensor_axes(component, quantity)
+        index = TENSOR_AXES.index(axes) if axes is not None else _COMPONENT_INDEX.get(component)
         if index is None or index >= len(vector):
             raise SolverError(f"结果字段 {spec.name} 的分量 {spec.component} 不受支持。")
         return vector[index]

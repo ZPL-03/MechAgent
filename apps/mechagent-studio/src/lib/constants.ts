@@ -46,16 +46,16 @@ export const STAGES: Array<{ key: StageKey; label: string; caption: string }> = 
   { key: "planner", label: "任务识别", caption: "需求拆分" },
   { key: "designer", label: "参数建模", caption: "结构化输入" },
   { key: "mesh", label: "网格生成", caption: "质量检查" },
-  { key: "solver", label: "求解执行", caption: "CalculiX" },
+  { key: "solver", label: "求解执行", caption: "求解器" },
   { key: "postproc", label: "结果提取", caption: "场量提取" },
   { key: "analyst", label: "工程校核", caption: "参考解验收" },
   { key: "reporter", label: "报告输出", caption: "Markdown" }
 ];
 
 export const RENDER_MODES = [
-  { key: "geometry", label: "几何", caption: "参数化模型", icon: Boxes },
+  { key: "geometry", label: "几何", caption: "模型外形", icon: Boxes },
   { key: "mesh", label: "网格", caption: "单元拓扑", icon: Layers3 },
-  { key: "result", label: "结果", caption: "位移云图", icon: Gauge }
+  { key: "result", label: "结果", caption: "结果场量", icon: Gauge }
 ] as const;
 export type RenderModeKey = (typeof RENDER_MODES)[number]["key"];
 

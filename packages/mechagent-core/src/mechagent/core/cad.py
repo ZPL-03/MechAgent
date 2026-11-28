@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from mechagent.core.exceptions import CADError
 from mechagent.core.models import GeometryType
+from mechagent.core.paths import file_sha256
 
 
 class CADConfig(BaseModel):
@@ -106,6 +107,16 @@ class CADTopologyEntity(BaseModel):
     center: tuple[float, float, float]
     measure: float = Field(ge=0)
     children: list[str] = Field(default_factory=list)
+
+
+class CADSurfacePreview(BaseModel):
+    """显示用曲面三角片；面键沿用同次导入的拓扑标识，顶点为全局毫米坐标。"""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    schema_version: Literal[1] = 1
+    vertices: list[tuple[float, float, float]]
+    faces: dict[str, list[tuple[int, int, int]]]
 
 
 class CADArtifact(BaseModel):
@@ -270,6 +281,8 @@ class CADImportResult(BaseModel):
     validation: GeometryValidation | None = None
     region_bindings: list[RegionBinding] = Field(default_factory=list)
     geometry_file: Optional[Path] = None
+    surface: CADSurfacePreview | None = None
+    surface_diagnostic: str | None = None
     wall_time: float = Field(ge=0)
     metadata: dict[str, Any] = Field(default_factory=dict)
     error_message: Optional[str] = None
@@ -384,11 +397,19 @@ class AbstractCADKernel(ABC):
             CADGeometrySummary(...)
         """
 
-    def import_model(self, source: Path) -> CADImportResult:
+    def summarize_with_surface(
+        self, shape: Any
+    ) -> tuple[CADGeometrySummary, CADSurfacePreview | None, str | None]:
+        """支持曲面离散的适配器在同一导入会话生成摘要和显示数据。"""
+
+        return self.summarize(shape), None, "CAD 内核不提供曲面预览。"
+
+    def import_model(self, source: Path, *, include_surface: bool = False) -> CADImportResult:
         """按固定模板执行 CAD 导入流程。
 
         Args:
             source: CAD 文件路径。
+            include_surface: 是否读取显示用三角片；不改变几何校验和求解网格。
 
         Returns:
             CADImportResult: 统一 CAD 导入结果；硬失败返回 ``success=False``。
@@ -406,7 +427,10 @@ class AbstractCADKernel(ABC):
             shape = self.load(source)
             if self.config.healing:
                 shape = self.repair(shape)
-            summary = self.summarize(shape)
+            if include_surface:
+                summary, surface, surface_diagnostic = self.summarize_with_surface(shape)
+            else:
+                summary, surface, surface_diagnostic = self.summarize(shape), None, None
             validation = validate_cad_summary(summary)
             artifact = _cad_artifact(source, summary)
             bindings = region_bindings_from_summary(summary)
@@ -432,6 +456,8 @@ class AbstractCADKernel(ABC):
             artifact=artifact,
             validation=validation,
             region_bindings=bindings,
+            surface=surface,
+            surface_diagnostic=surface_diagnostic,
             wall_time=time.perf_counter() - start,
         )
 
@@ -643,7 +669,7 @@ def _cad_artifact(source: Path, summary: CADGeometrySummary) -> CADArtifact | No
         source_path = source.resolve()
         if not source_path.is_file():
             return None
-        source_hash = _sha256_file(source_path)
+        source_hash = file_sha256(source_path)
         source_size = source_path.stat().st_size
     except OSError:
         return None
@@ -664,14 +690,6 @@ def _cad_artifact(source: Path, summary: CADGeometrySummary) -> CADArtifact | No
         topology_digest=summary.topology_digest,
         summary_digest=summary_digest,
     )
-
-
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 CADGeometrySummary.model_rebuild()
@@ -737,6 +755,32 @@ class GeometryCandidate(BaseModel):
     geometry_validation: GeometryValidation | None = None
     region_bindings: list[RegionBinding] = Field(default_factory=list)
     missing_fields: list[str] = Field(default_factory=list)
+
+    def to_model_metadata(self) -> dict[str, Any]:
+        """生成结构化案例使用的 CAD 来源和区域契约。"""
+
+        return {
+            "geometry_source": "cad",
+            "cad_geometry": self.model_dump(
+                mode="json",
+                include={
+                    "source_format",
+                    "source_path",
+                    "source_sha256",
+                    "topology_digest",
+                    "bbox_min",
+                    "bbox_max",
+                    "watertight",
+                    "healing_applied",
+                    "region_candidates",
+                    "topology_entities",
+                    "parts",
+                    "artifact",
+                    "geometry_validation",
+                    "region_bindings",
+                },
+            ),
+        }
 
 
 def is_multi_solid_cad_metadata(metadata: Mapping[str, Any]) -> bool:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import ntpath
@@ -13,16 +12,20 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any
-from uuid import uuid4
+from typing import Any, TextIO
 
+from mechagent.core.paths import atomic_output_path, file_sha256, is_link_stat
 from mechagent.redaction import redact_sensitive_text
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _GIT_COMMIT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 _PROVENANCE_SCHEMA = "mechagent.evidence-provenance.v1"
+
+sha256 = file_sha256
 
 
 def runtime_provenance(
@@ -212,25 +215,38 @@ def _command_version(command: str | Path | tuple[str, ...]) -> str:
     return redact_sensitive_text(output[0]) if output else "unknown"
 
 
-def atomic_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
-    try:
-        with temporary.open("w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2, allow_nan=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
+def prepare_run_directory(directory: Path) -> None:
+    """仅在新建或空目录中写入独立运行证据。"""
+
+    directory.mkdir(parents=True, exist_ok=True)
+    if is_link_stat(directory.lstat()):
+        raise ValueError(f"证据目录不能是链接：{directory}")
+    if any(directory.iterdir()):
+        raise FileExistsError(f"证据目录必须为空：{directory}")
 
 
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+@contextmanager
+def atomic_text(path: Path) -> Iterator[TextIO]:
+    """在同目录写入和同步临时文件，成功后替换目标。"""
+
+    with atomic_output_path(path) as temporary, temporary.open("w", encoding="utf-8") as stream:
+        yield stream
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def atomic_json(path: Path, value: Any, *, compact: bool = False) -> None:
+    """原子发布 JSON；密集结果可省略格式空白。"""
+
+    with atomic_text(path) as stream:
+        json.dump(
+            value,
+            stream,
+            ensure_ascii=False,
+            indent=None if compact else 2,
+            separators=(",", ":") if compact else None,
+            allow_nan=False,
+        )
 
 
 def artifact_records(
@@ -248,7 +264,7 @@ def artifact_records(
         if (
             path.is_symlink()
             or not path.is_file()
-            or path.name == manifest_name
+            or path == root / manifest_name
             or _is_sqlite_journal(path)
         ):
             continue
@@ -445,46 +461,96 @@ def write_manifest(
     return path
 
 
-def verify_manifest(path: Path, *, require_provenance: bool = False) -> list[str]:
-    """返回缺失、越界或哈希不匹配的证据项；无错误时返回空列表。"""
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if payload.get("schema_version") != 1:
-        raise ValueError("不支持的证据清单版本。")
+def verify_manifest(
+    path: Path,
+    *,
+    require_provenance: bool = False,
+    expected_commit: str | None = None,
+    require_passed: bool = False,
+) -> list[str]:
+    """核对证据文件与可选验收条件；预期提交要求清单记录干净的工作树。"""
+    if expected_commit is not None and not _GIT_COMMIT.fullmatch(expected_commit):
+        return ["invalid_expected_commit"]
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return [f"invalid_manifest: JSON line {exc.lineno} column {exc.colno}"]
+    except (OSError, UnicodeError) as exc:
+        return [f"unreadable_manifest: {type(exc).__name__}"]
+    if not isinstance(payload, dict) or type(payload.get("schema_version")) is not int:
+        return ["invalid_manifest: schema_version"]
+    if payload["schema_version"] != 1:
+        return ["unsupported_manifest: schema_version"]
+    if not isinstance(records := payload.get("artifacts"), list):
+        return ["invalid_manifest: artifacts"]
     root = path.parent.resolve()
-    errors = []
+    errors: list[str] = []
     if "provenance" in payload:
-        errors.extend(_validate_provenance(payload["provenance"]))
-    elif require_provenance:
+        provenance = payload["provenance"]
+        provenance_errors = _validate_provenance(provenance)
+        errors.extend(provenance_errors)
+        if expected_commit is not None and not provenance_errors:
+            # 完整性校验可以保留开发和失败证据，提交门禁只接收已知的干净来源。
+            source = provenance["source"]
+            if source["git_commit"] != expected_commit:
+                errors.append("source_commit_mismatch")
+            if source["git_dirty"] is not False:
+                errors.append("source_not_clean")
+    elif require_provenance or expected_commit is not None:
         errors.append("missing_provenance")
-    seen = set()
-    for item in payload["artifacts"]:
-        relative = item["path"]
-        candidate = root / relative
+    if require_passed and payload.get("status") != "passed":
+        errors.append("verification_not_passed")
+    seen: set[Path] = set()
+    for index, item in enumerate(records):
         if (
-            relative in seen
-            or Path(relative).is_absolute()
-            or ".." in Path(relative).parts
-            or candidate.is_symlink()
-            or not candidate.resolve().is_relative_to(root)
+            not isinstance(item, dict)
+            or not isinstance(relative := item.get("path"), str)
+            or type(size := item.get("size")) is not int
+            or size < 0
+            or not isinstance(digest := item.get("sha256"), str)
+            or not _SHA256.fullmatch(digest)
+        ):
+            errors.append(f"invalid_artifact: {index}")
+            continue
+        local = Path(relative)
+        candidate = root / local
+        # 清单使用规范的相对路径；禁止链接、重复记录和跨平台路径别名。
+        if (
+            not relative
+            or local == Path(".")
+            or local in seen
+            or local.as_posix() != relative
+            or _is_absolute_path(relative, relative.replace("\\", "/"))
+            or "\\" in relative
+            or "\x00" in relative
+            or ".." in local.parts
+            or candidate == root / path.name
         ):
             errors.append(f"invalid_path: {relative}")
-        elif not candidate.is_file():
-            errors.append(f"missing: {relative}")
-        elif candidate.stat().st_size != item["size"] or sha256(candidate) != item["sha256"]:
-            errors.append(f"hash_mismatch: {relative}")
-        seen.add(relative)
+            continue
+        try:
+            if candidate.is_symlink() or candidate.resolve() != candidate:
+                errors.append(f"invalid_path: {relative}")
+                continue
+            seen.add(local)
+            if not candidate.is_file():
+                errors.append(f"missing: {relative}")
+            elif candidate.stat().st_size != size or sha256(candidate) != digest:
+                errors.append(f"hash_mismatch: {relative}")
+        except (OSError, RuntimeError) as exc:
+            errors.append(f"unreadable_artifact: {relative} ({type(exc).__name__})")
     for candidate in root.rglob("*"):
         if (
             candidate.is_symlink()
             or not candidate.is_file()
-            or candidate.name == path.name
+            or candidate == root / path.name
             or candidate.name.endswith((".tmp", ".log"))
             or _is_sqlite_journal(candidate)
         ):
             continue
-        relative = candidate.relative_to(root).as_posix()
-        if relative not in seen:
-            errors.append(f"unlisted: {relative}")
+        local = candidate.relative_to(root)
+        if local not in seen:
+            errors.append(f"unlisted: {local.as_posix()}")
     return errors
 
 
@@ -501,7 +567,8 @@ def _validate_provenance(value: object) -> list[str]:
             not isinstance(commit, str) or not _GIT_COMMIT.fullmatch(commit)
         ):
             errors.append("invalid_provenance: source.git_commit")
-        if source.get("git_dirty") not in (True, False, "unknown"):
+        dirty = source.get("git_dirty")
+        if not isinstance(dirty, bool) and dirty != "unknown":
             errors.append("invalid_provenance: source.git_dirty")
     runtime = value.get("runtime")
     if not isinstance(runtime, dict) or not all(

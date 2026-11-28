@@ -1,31 +1,40 @@
+import type { ReactNode } from "react";
 import { useI18n } from "../i18n/LocaleProvider";
 import { ClipboardList, Copy, LoaderCircle, Play, Share2 } from "lucide-react";
 import { summaryLabel, uniqueStrings } from "../lib/format";
 import { jobStatusLabel } from "../lib/job";
 import type { DisplayItem } from "../lib/uiTypes";
-import type { StudioInspectionResponse, StudioJobResponse } from "../types";
+import type { StudioInputMode, StudioInspectionResponse, StudioJobResponse } from "../types";
 
 export function Composer({
+  inputMode, onInputModeChange, caseControls, cadControls, caseReady,
   request,
   onRequestChange,
-  useParameterCompletion,
-  onParameterCompletionChange,
+  useLlmAgents,
+  onLlmAgentsChange,
   inspection,
   inspectionRunning,
   running,
+  canSubmit,
   onRun,
   cliCommand,
   workspaceLink,
   onCopy,
   job, jobError, disconnected, onCancel, onReconnect, onStopTracking,
 }: {
+  inputMode: StudioInputMode;
+  onInputModeChange: (mode: StudioInputMode) => void;
+  caseControls: ReactNode;
+  cadControls: ReactNode;
+  caseReady: boolean;
   request: string;
   onRequestChange: (value: string) => void;
-  useParameterCompletion: boolean;
-  onParameterCompletionChange: (value: boolean) => void;
+  useLlmAgents: boolean;
+  onLlmAgentsChange: (value: boolean) => void;
   inspection: StudioInspectionResponse | null;
   inspectionRunning: boolean;
   running: boolean;
+  canSubmit: boolean;
   onRun: () => void;
   cliCommand: string;
   workspaceLink: string;
@@ -39,6 +48,7 @@ export function Composer({
 }) {
   const { t } = useI18n();
   const trimmed = request.trim();
+  const isText = inputMode === "text";
   return (
     <section className="panel composer-panel">
       <div className="panel-title">
@@ -48,7 +58,16 @@ export function Composer({
           </span>
           <h2>{t("工程请求")}</h2>
         </div>
+        <select className="composer-mode" aria-label={t("输入类型")} disabled={running}
+          value={inputMode} onChange={(event) => onInputModeChange(event.target.value as StudioInputMode)}>
+          <option value="text">{t("文字请求")}</option>
+          <option value="case">{t("案例 JSON")}</option>
+          <option value="cad">{t("CAD 文件")}</option>
+        </select>
       </div>
+      <div hidden={inputMode !== "case"}>{caseControls}</div>
+      <div hidden={inputMode !== "cad"}>{cadControls}</div>
+      {isText && <>
       <textarea
         disabled={running}
         value={request}
@@ -65,21 +84,22 @@ export function Composer({
           <input
             disabled={running}
             type="checkbox"
-            checked={useParameterCompletion}
+            checked={useLlmAgents}
             onChange={(event) =>
-              onParameterCompletionChange(event.target.checked)
+              onLlmAgentsChange(event.target.checked)
             }
           />
           <span className="switch-track" aria-hidden="true">
             <span className="switch-thumb" />
           </span>
-          <span>{t("参数补全")}</span>
+          <span>{t("LLM 辅助")}</span>
         </label>
         <span className="text-counter">
           {trimmed.length} {t("字符")}
         </span>
       </div>
       <PreflightPanel inspection={inspection} loading={inspectionRunning} />
+      </>}
       {job && <p className="job-status" role="status">
         {job.job_id.slice(0, 8)} · {t(jobStatusLabel(job.status))}
       </p>}
@@ -89,11 +109,12 @@ export function Composer({
       </button><button type="button" className="secondary-action" onClick={onStopTracking}>
         {t("停止跟踪")}
       </button></div>}
+      {!canSubmit && <p className="job-status">{t("只读权限，可预检和查看作业。")}</p>}
       <div className="composer-actions">
         <button
           className="primary-action"
           type="button"
-          disabled={running}
+          disabled={!canSubmit || running || (!isText && !caseReady)}
           onClick={onRun}
         >
           {running ? (
@@ -103,10 +124,11 @@ export function Composer({
           )}
           <span>{running ? (job ? t(jobStatusLabel(job.status)) : t("提交中…")) : t("运行仿真")}</span>
         </button>
-        {running && job && <button className="secondary-action" type="button"
+        {canSubmit && running && job && <button className="secondary-action" type="button"
           disabled={job.status === "cancelling"} onClick={onCancel}>
           {t("取消")}
         </button>}
+        {isText && <>
         <button
           className="secondary-action"
           title={t("复制当前请求的 CLI 复现命令")}
@@ -118,7 +140,7 @@ export function Composer({
           <Copy aria-hidden="true" size={16} />
           <span>CLI</span>
         </button>
-        <button
+        {workspaceLink && <button
           className="secondary-action icon-action"
           title={t("复制当前工作台链接")}
           type="button"
@@ -127,7 +149,8 @@ export function Composer({
           onClick={() => onCopy(workspaceLink, t("工作台链接"))}
         >
           <Share2 aria-hidden="true" size={16} />
-        </button>
+        </button>}
+        </>}
       </div>
     </section>
   );
@@ -157,7 +180,7 @@ function PreflightPanel({
     ? t("识别中")
     : inspection?.ready
       ? t("可执行")
-      : inspection?.success
+      : inspection?.success && missingFields.length > 0
         ? t("需补充")
         : inspection
           ? t("待修正")
@@ -200,9 +223,9 @@ function PreflightPanel({
           }
         />
       </div>
-      {errors.length > 0 && (
-        <p className="preflight-error">{t(errors[0]?.message)}</p>
-      )}
+      {uniqueStrings(errors.map((error) => error.message)).map((message) => (
+        <p key={message} className="preflight-error">{t(message)}</p>
+      ))}
     </section>
   );
 }

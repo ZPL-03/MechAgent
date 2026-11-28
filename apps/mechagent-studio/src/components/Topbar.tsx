@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { useI18n } from "../i18n/LocaleProvider";
 import {
   AlertTriangle,
@@ -30,6 +31,7 @@ export function Topbar({
   health,
   runtimeStatusInfo,
   statusMessage,
+  access,
 }: {
   result: StudioRunResponse | null;
   running: boolean;
@@ -37,7 +39,20 @@ export function Topbar({
   health: StudioHealth | null;
   runtimeStatusInfo: RuntimeStatus;
   statusMessage: string;
+  access?: ReactNode;
 }) {
+  return (
+    <StudioHeader>
+      <div className="topbar-status" role="status" aria-label={statusMessage}>
+        <StatusPill result={result} running={running} />
+      </div>
+      <RuntimeDiagnosticsMenu diagnostics={diagnostics} health={health} status={runtimeStatusInfo} />
+      {access}
+    </StudioHeader>
+  );
+}
+
+export function StudioHeader({ children }: { children?: ReactNode }) {
   const { t } = useI18n();
   return (
     <header className="topbar">
@@ -59,17 +74,8 @@ export function Topbar({
           <p>{t("开源 CAE/FEA 多智能体仿真工作台")}</p>
         </div>
       </div>
-      <div
-        className="topbar-actions"
-        aria-live="polite"
-        aria-label={t(statusMessage)}
-      >
-        <StatusPill result={result} running={running} />
-        <RuntimeDiagnosticsMenu
-          diagnostics={diagnostics}
-          health={health}
-          status={runtimeStatusInfo}
-        />
+      <div className="topbar-actions">
+        {children}
         <LanguageToggle />
         <ThemeToggle />
       </div>
