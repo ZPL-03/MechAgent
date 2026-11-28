@@ -73,7 +73,9 @@ def _evaluate_case_history(context: ResultEvaluationContext) -> list[StepEvaluat
         return []
     evaluations = []
     # 帧只共享网格和执行状态。末步标量、原始场及选择字段均不参与其他步的计算。
-    mesh = {key: result[key] for key in ("nodes", "mesh_nodes", "cad_mesh_sha256") if key in result}
+    mesh: dict[str, Any] = {
+        key: result[key] for key in ("nodes", "mesh_nodes", "cad_mesh_sha256") if key in result
+    }
     for frame in case_end_frames(case, result.get("field_history")):
         step_context = with_context(
             context,
