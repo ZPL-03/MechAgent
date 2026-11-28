@@ -14,6 +14,7 @@ import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from pytest import CaptureFixture, MonkeyPatch
+from rich.text import Text
 from typer.testing import CliRunner
 
 from mechagent.cli import app
@@ -948,7 +949,7 @@ def test_cli_studio_rejects_auto_run_without_request() -> None:
     )
 
     assert result.exit_code == 2
-    assert "requires --request" in result.output
+    assert "requires --request" in Text.from_ansi(result.output).plain
 
 
 def test_visualizations_require_real_mesh_and_solver_fields() -> None:

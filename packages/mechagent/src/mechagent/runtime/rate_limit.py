@@ -49,14 +49,16 @@ class SlidingWindowRateLimiter:
 
         if self._limit is None:
             return RateLimitDecision(True, None, None, 0)
-        now = self._clock()
-        cutoff = now - self._window_seconds
         with self._lock:
+            # 在锁内取时间，保证队列中的事件顺序与时间顺序一致。
+            now = self._clock()
             events = self._events.setdefault(key, deque())
-            while events and events[0] <= cutoff:
+            while events and now - events[0] >= self._window_seconds:
                 events.popleft()
             if len(events) >= self._limit:
-                retry_after = max(1, math.ceil(events[0] + self._window_seconds - now))
+                # 先算经过时间，避免将窗口加到时间戳时产生舍入误差。
+                remaining_seconds = self._window_seconds - (now - events[0])
+                retry_after = max(1, math.ceil(remaining_seconds))
                 return RateLimitDecision(False, self._limit, 0, retry_after)
             events.append(now)
             return RateLimitDecision(True, self._limit, self._limit - len(events), 0)
