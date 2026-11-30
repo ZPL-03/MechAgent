@@ -10,6 +10,7 @@ from threading import Event, Thread
 from typing import Any
 
 import psutil
+from pydantic import ValidationError
 
 from mechagent.app import MechAgent
 from mechagent.config import StudioStorageSettings
@@ -77,6 +78,12 @@ def execute(store: JobStore, job_id: str, token: str) -> None:
             raise ValueError("历史作业缺少配置文件哈希；请显式重新提交该作业。")
         if sha256(Path(job["config_path"])) != job["config_hash"]:
             raise ValueError("配置文件与提交时的哈希不一致；请使用当前配置显式重试。")
+        # 只有 NULL 代表自然语言作业，其余存档输入须通过版本和内容校验。
+        stored_case = job["case_input_json"]
+        try:
+            submission = STORED_CASE.validate_json(stored_case) if stored_case is not None else None
+        except ValidationError as exc:
+            raise ValueError("存档案例无法解析；请重新提交案例。") from exc
         agent = MechAgent.from_config(job["config_path"])
         secrets = (agent.config.llm.api_key,)
         agent.config.output.output_dir = directory / "runs"
@@ -87,8 +94,6 @@ def execute(store: JobStore, job_id: str, token: str) -> None:
                 archive_workflow_results(workflow, summary, directory, secrets=secrets)
             )
 
-        stored_case = job["case_input_json"]
-        submission = STORED_CASE.validate_json(stored_case) if stored_case else None
         source = None
         if isinstance(submission, CADCaseInput):
             source = store.materialize_artifact(job_id, submission.source.artifact_path)

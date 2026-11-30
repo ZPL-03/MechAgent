@@ -229,17 +229,18 @@ class JobStore:
             artifact_root or self.database.parent / "objects"
         )
         with self.connect() as connection:
-            connection.execute("PRAGMA journal_mode=WAL")
-            current = int(connection.execute("PRAGMA user_version").fetchone()[0])
-            if current > DATABASE_SCHEMA_VERSION:
-                raise ValueError(f"不支持的作业数据库版本：{current}")
             connection.execute("BEGIN IMMEDIATE")
             try:
+                current = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                if not 0 <= current <= DATABASE_SCHEMA_VERSION:
+                    raise ValueError(f"不支持的作业数据库版本：{current}")
                 self._migrate(connection)
                 connection.commit()
             except BaseException:
                 connection.rollback()
                 raise
+            # 仅在版本校验及迁移成功后切换日志模式；SQLite 要求在事务外执行。
+            connection.execute("PRAGMA journal_mode=WAL")
 
     @classmethod
     def from_settings(cls, settings: StudioStorageSettings) -> JobStore:
@@ -258,8 +259,7 @@ class JobStore:
         """在一个事务中完成可重复执行的向前迁移。
 
         历史作业缺少组织和项目时归入 local/default；缺少结构化输入时视为自然语言作业。
-        迁移只做可回滚的加法操作。缺少配置文件的历史作业保留空哈希，worker
-        会拒绝执行并要求显式重新提交，避免把未经确认的旧输入静默求解。
+        迁移只做可回滚的加法操作。已有配置摘要保持不变，缺少原始摘要的作业不能执行。
         """
 
         connection.execute(
@@ -307,14 +307,8 @@ class JobStore:
                 str(row[1]) for row in connection.execute("PRAGMA table_info(jobs)").fetchall()
             }
             if "config_hash" not in columns:
+                # 当前配置文件无法证明历史作业提交时的内容，保留未记录的摘要。
                 connection.execute("ALTER TABLE jobs ADD COLUMN config_hash TEXT")
-                rows = connection.execute("SELECT job_id,config_path FROM jobs").fetchall()
-                for row in rows:
-                    config = Path(str(row[1]))
-                    value = sha256(config) if config.is_file() else None
-                    connection.execute(
-                        "UPDATE jobs SET config_hash=? WHERE job_id=?", (value, row[0])
-                    )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS events (
                     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
