@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,7 @@ from mechagent.runtime.store import (
     JobStore,
     QueueFullError,
 )
+from mechagent.runtime.worker import execute
 
 
 @pytest.fixture
@@ -349,19 +351,28 @@ def test_finish_persists_worker_exit_code(store: JobStore) -> None:
         )
 
 
-def test_future_database_version_is_rejected(tmp_path: Path) -> None:
-    database = tmp_path / "future.sqlite3"
-    with sqlite3.connect(database) as connection:
-        connection.execute("PRAGMA user_version=99")
-    with pytest.raises(ValueError, match="数据库版本"):
+@pytest.mark.parametrize("version", [-1, DATABASE_SCHEMA_VERSION + 1])
+def test_unsupported_database_version_leaves_database_unchanged(
+    tmp_path: Path, version: int
+) -> None:
+    database = tmp_path / "unsupported.sqlite3"
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute(f"PRAGMA user_version={version}")
+    original = database.read_bytes()
+
+    with pytest.raises(ValueError, match=f"不支持的作业数据库版本：{version}"):
         JobStore(database)
+
+    assert database.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [database]
 
 
 def test_legacy_database_migrates_and_records_schema_versions(tmp_path: Path) -> None:
     database = tmp_path / "legacy.sqlite3"
+    job_id = "1" * 32
     config = tmp_path / "config.yaml"
     config.write_text("{}", encoding="utf-8")
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.executescript(
             """
             CREATE TABLE jobs (
@@ -382,8 +393,8 @@ def test_legacy_database_migrates_and_records_schema_versions(tmp_path: Path) ->
         )
         connection.execute(
             """INSERT INTO jobs(job_id,request,use_llm_agents,config_path,cwd,status,created_at)
-            VALUES('legacy-job','请求',0,?,?, 'queued',?)""",
-            (str(config), str(tmp_path), time.time()),
+            VALUES(?,?,0,?,?, 'queued',?)""",
+            (job_id, "请求", str(config), str(tmp_path), time.time()),
         )
 
     store = JobStore(database)
@@ -408,11 +419,47 @@ def test_legacy_database_migrates_and_records_schema_versions(tmp_path: Path) ->
         }
         versions = connection.execute("SELECT version FROM schema_migrations ORDER BY version")
         assert [row[0] for row in versions] == list(range(1, DATABASE_SCHEMA_VERSION + 1))
-    migrated = store.get("legacy-job")
-    assert migrated["config_hash"]
+    migrated = store.get(job_id)
+    assert migrated["config_hash"] is None
     assert migrated["case_input_json"] is None
     assert store.payload(migrated, include_result=False)["input_kind"] == "text"
-    assert store.submit("新请求", False, config, max_queued=2)["status"] == "queued"
+
+    claimed = store.claim(1)
+    assert claimed is not None and claimed["job_id"] == job_id
+    execute(store, claimed["job_id"], claimed["token"])
+    rejected = store.get(job_id)
+    assert rejected["status"] == "failed"
+    assert "历史作业缺少配置文件哈希" in rejected["error"]
+    assert rejected["config_hash"] is None
+
+    retry = store.submit("请求", False, config, max_queued=2, parent_job_id=job_id)
+    assert retry["status"] == "queued"
+    assert retry["parent_job_id"] == job_id
+    assert retry["config_hash"] == sha256(config)
+
+
+def test_worker_rejects_empty_stored_case_instead_of_executing_text(
+    store: JobStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pending = submit(store)
+    with store.transaction() as connection:
+        connection.execute(
+            "UPDATE jobs SET case_input_json='' WHERE job_id=?", (pending["job_id"],)
+        )
+    called = False
+
+    def record_text_execution(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(MechAgent, "_run", record_text_execution)
+    claimed = store.claim(1)
+    assert claimed is not None and claimed["job_id"] == pending["job_id"]
+    execute(store, claimed["job_id"], claimed["token"])
+    rejected = store.get(claimed["job_id"])
+    assert not called
+    assert rejected["status"] == "failed"
+    assert "存档案例无法解析" in rejected["error"]
 
 
 def test_startup_failure_is_interrupted_without_reexecution(store: JobStore) -> None:

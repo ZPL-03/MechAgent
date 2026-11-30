@@ -92,6 +92,7 @@ import mechagent.core
 from mechagent import MechAgent, MechAgentResult
 from mechagent.cli import app as cli_app
 from mechagent.core.validation import tc01_model_params
+from mechagent.orchestrator.ids import new_run_id
 from mechagent.orchestrator.workflow import SequentialWorkflow
 
 target = Path(__import__("os").environ["PYTHONPATH"]).resolve()
@@ -162,6 +163,11 @@ for asset in re.findall(r'(?:src|href)="(/(?:assets|brand)/[^"]+)"', html):
     resource = studio_index.parent / asset.lstrip("/")
     if not resource.is_file():
         raise AssertionError(f"缺少 Studio 资源: {resource}")
+
+# 运行目录标识在最小安装中即可生成，不依赖系统时区数据库。
+run_id = new_run_id("wheel smoke")
+if not re.fullmatch(r"RUN_\d{8}_\d{6}_\d{6}_[0-9a-f]{8}", run_id):
+    raise AssertionError(f"运行标识格式异常: {run_id}")
 
 params = tc01_model_params()
 print(json.dumps({
