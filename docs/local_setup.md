@@ -125,7 +125,14 @@ python -m mechagent.cli examples
 
 质量门禁、真实算例与隔离安装见[验证与质量门禁](validation.md)。
 
-`python scripts/clean_artifacts.py --dry-run` 列出路径；省略 `--dry-run` 清理可再生成的缓存、依赖目录和构建产物，保留 `mechagent_output`、Studio 浏览器与 HTTP 检查的归档目录、FEM 和配置。`--include-studio-runtime` 包含 Studio 数据库和对象目录，`--include-runs` 包含运行证据及求解产物。仅在确认无需保留相应数据时使用这些选项。Git 跟踪文件、活动作业及求解锁下的产物受清理保护。
+`python scripts/clean_artifacts.py` 清理可重建的开发缓存、Studio 前端依赖和构建产物，跳过含 `pyvenv.cfg` 或 `conda-meta/history` 的 Python 环境。加上 `--dry-run` 可预览同一组选项的删除路径。
+
+| 额外选项 | 清理范围 |
+| --- | --- |
+| `--include-runs` | 运行证据、Studio 验收归档和求解产物，保留 `mechagent_output/.studio` |
+| `--include-studio-runtime` | `mechagent_output/.studio` 中的作业库、作业文件和对象，保留其他运行证据 |
+
+两个选项可以合用。显式清理前，脚本检查作业状态与求解锁。存在未结束或状态未知的作业、无法读取的作业库或求解锁时，清理停止。所有模式均保留 Git 跟踪文件。
 
 ## Abaqus 本机检查
 

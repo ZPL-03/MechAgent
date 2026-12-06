@@ -33,7 +33,7 @@ MechAgent 以稳定的案例、工具和结果契约连接自然语言请求、C
 - 区分原生节点、积分点、单元与全模型结果，声明单位、坐标、区域、分析步、增量和时间。比较时记录覆盖率、匹配方式和容差；跨不同离散方式的映射需说明聚合或插值依据。
 - 验收：线弹性静力按步核对累计时间、求解增量、结束解帧和所需场量。[矩形实体](validation.md#verify-structured-studio)和[共节点 BREP](validation.md#verify-studio-cad-partition)真实作业分别检验逐步评价、双后端对照及恢复读取。[Abaqus 固定增量](validation.md#verify-abaqus-increments)验证输出间隔、结束解帧和中间帧工程量。[支承反力对照](validation.md#verify-nodal-reactions)单独验收各受约束自由度；[六面体独立参考](validation.md#verify-hex-support-reference)分别判定同网格复现、细化稳定性及局部反力误差。非线性自动增量独立验收。
 - 网格细化：在[矩形实体网格对照](validation.md#verify-structured-mesh-study)中分别核对轴向、截面及联合细化的等效反力。每组判定对应明确的公共面分辨率。[同网格单元对照](validation.md#verify-structured-elements)表明，仅细化轴向未使固定端局部反力通过验收；[轴向与截面联合细化](validation.md#verify-structured-combined)通过位移对照及合力平衡，带载步的局部反力未通过。[同网格离散解](validation.md#verify-structured-same-mesh)在三档网格核对 C3D8 的体积应变积分与 C3D8R 的沙漏刚度。[固定端加密位置对照](validation.md#verify-structured-support-density)在相同网格预算下比较贴边和向内偏移的加密方案。两者的带载局部反力均未通过；支承过渡、评价区域与更高阶单元需分别建立参考和判据。
-- 曲面受压分别验收离散合力、原生场解析误差、同网格后端差值及相邻网格稳定性。厚壁圆筒的参考范围见[原生应力验收](validation.md#verify-cad-native-stress)。[整网格场传递](validation.md#verify-cad-mesh-transfer)按方向记录场量覆盖和超差；分区守恒、断开界面、壳截面及梁展开场需各自建立参考和判据。
+- 曲面受压分别验收离散合力、原生场解析误差、同网格后端差值及相邻网格稳定性。厚壁圆筒的参考范围见[原生应力验收](validation.md#verify-cad-native-stress)。[整网格场传递](validation.md#verify-cad-mesh-transfer)按方向记录场量覆盖和超差；[分区应变能校核](validation.md#verify-partition-energy)在共节点异材实体上双向通过，厚壁圆筒粗网格的带载帧在两个方向均超差。非均匀场的守恒传递、断开界面、壳截面和梁展开场仍需分别验证。
 
 ### 4. 运行和数据
 

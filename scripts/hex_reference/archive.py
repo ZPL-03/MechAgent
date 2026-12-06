@@ -17,7 +17,12 @@ from scripts.hex_reference.elasticity import Axes, ElasticBlock, face_axis_integ
 from mechagent import StructuredCaseInput
 from mechagent.core.adapters.abaqus import ODB_TIME_RTOL
 from mechagent.core.adapters.calculix import FRD_TIME_RTOL
-from mechagent.core.adapters.static_inp import InpCard, fixed_translation_axes, iter_inp_cards
+from mechagent.core.adapters.static_inp import (
+    InpCard,
+    case_step_cload_rows,
+    fixed_translation_axes,
+    iter_inp_cards,
+)
 from mechagent.core.cad_mesh import native_node_matches
 from mechagent.core.integration_points import finite_value
 from mechagent.core.models import (
@@ -48,17 +53,6 @@ from mechagent.evidence import sha256, verify_manifest
 Point = tuple[float, float, float]
 
 # 以下卡片只控制输出，不改变参考问题的物理输入。
-_OUTPUT_CARDS = frozenset(
-    {
-        "*NODE FILE",
-        "*EL FILE",
-        "*EL PRINT",
-        "*OUTPUT",
-        "*NODE OUTPUT",
-        "*ELEMENT OUTPUT",
-        "*ENERGY OUTPUT",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -403,7 +397,7 @@ def _check_deck(
         raise ValueError("实际求解输入的分析步数量或结束位置不一致。")
     start = 8
     for step, end in zip(steps, ends, strict=True):
-        rows = _step_load(deck[start : end + 1], step, backend)
+        rows = case_step_cload_rows(deck[start : end + 1], step, backend)
         start = end + 1
         total = block.force_n * step.load_scale
         actual = {}
@@ -418,26 +412,3 @@ def _check_deck(
             for label, value in actual.items()
         ):
             raise ValueError(f"分析步 {step.step_id} 缺少目标端面的均匀轴向载荷。")
-
-
-def _step_load(section: list[InpCard], step: LoadStepSpec, backend: str) -> list[str]:
-    # 每步只接受一个重置载荷卡；拒绝跨步、步外和额外载荷定义。
-    abaqus = backend == "abaqus"
-    options = (f"NAME={step.step_id.upper()}", "INC=1", "AMPLITUDE=RAMP") if abaqus else ()
-    timing = ("DIRECT",) if abaqus else ()
-    if (
-        len(section) < 4
-        or section[0] != ("*STEP", options, [])
-        or section[1][:2] != ("*STATIC", timing)
-        or section[2][:2] != ("*CLOAD", ("OP=NEW",))
-        or section[-1] != ("*END STEP", (), [])
-        or any(card[0] not in _OUTPUT_CARDS for card in section[3:-1])
-    ):
-        raise ValueError(f"分析步 {step.step_id} 的静力或载荷卡片不符合参考契约。")
-    rows = section[1][2]
-    times = tuple(map(float, rows[0].split(","))) if len(rows) == 1 else ()
-    if len(times) != (2 if abaqus else 4) or any(
-        not math.isclose(value, step.duration, rel_tol=1e-11, abs_tol=0) for value in times
-    ):
-        raise ValueError(f"分析步 {step.step_id} 的输入时长或增量与案例不一致。")
-    return section[2][2]

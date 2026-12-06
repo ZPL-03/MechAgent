@@ -18,7 +18,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,8 +34,11 @@ from mechagent.config import (
     OutputSettings,
     StudioStorageSettings,
 )
-from mechagent.core.adapters.calculix_forces import parse_cload_steps
-from mechagent.core.adapters.static_inp import fixed_translation_axes, iter_inp_cards
+from mechagent.core.adapters.static_inp import (
+    case_cload_steps,
+    fixed_translation_axes,
+    iter_inp_cards,
+)
 from mechagent.core.cad_mesh import (
     CADStaticBoundaries,
     DofKey,
@@ -210,7 +213,7 @@ def _wait_ready(process: subprocess.Popen[str], base_url: str, timeout: float = 
 
 
 def _checkpoint_database(database: Path) -> None:
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=rw", uri=True)) as connection:
         result = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
     if result is None or int(result[0]) != 0:
         raise RuntimeError(f"SQLite WAL checkpoint 未完成：{database}")
@@ -460,6 +463,77 @@ def _wait_for_job(url: str, token: str, seconds: float = 120) -> dict[str, Any]:
     raise TimeoutError("作业未在限定时间内进入终态。")
 
 
+def _unfinished_jobs(database: Path) -> list[str]:
+    """从独立验收库读取作业，即使提交响应中断也能找到已入队的任务。"""
+    with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        return [
+            job_id
+            for job_id, status in db.execute("SELECT job_id, status FROM jobs")
+            if status not in TERMINAL
+        ]
+
+
+@contextmanager
+def _solver_server(config: Path, database: Path, token: str) -> Iterator[str]:
+    with _live_server(config) as base_url:
+        try:
+            yield base_url
+        except BaseException as cause:
+            # 独立 worker 可以在 API 退出后继续写入，取消必须在服务停止前完成。
+            try:
+                urls = [f"{base_url}/api/v1/jobs/{job_id}" for job_id in _unfinished_jobs(database)]
+                for url in urls:
+                    _fetch_json(f"{url}/cancel", token, status=202, body={})
+                for url in urls:
+                    _wait_for_job(url, token, seconds=30)
+            except Exception as exc:
+                raise RuntimeError(f"{cause} 验收作业取消确认失败：{exc}") from cause
+            raise
+
+
+def _solver_evidence(
+    directory: Path,
+    filename: str,
+    report: dict[str, Any],
+    databases: tuple[Path, ...],
+    *,
+    config_paths: dict[str, Path] | None,
+    tool_commands: dict[str, str | Path | tuple[str, ...]],
+    tool_versions: dict[str, str],
+) -> dict[str, Any]:
+    scope = directory
+    try:
+        for database in databases:
+            if not database.exists() and report["status"] == "failed":
+                # 预检失败时可能尚未创建源库或启动恢复。
+                continue
+            unfinished = _unfinished_jobs(database)
+            if unfinished:
+                raise RuntimeError(
+                    f"{database.relative_to(directory)} 有未结束作业：{', '.join(unfinished)}"
+                )
+            _checkpoint_database(database)
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        # 保留原始作业目录。独立诊断清单只覆盖已写完的报告。
+        scope = directory / "diagnostics"
+        report.update(status="failed", archive_error=str(exc), evidence_scope="diagnostics")
+        atomic_json(directory / filename, report)
+    atomic_json(scope / filename, report)
+    manifest = write_manifest(
+        scope,
+        status=report["status"],
+        details=report,
+        config_paths=config_paths,
+        tool_commands=tool_commands,
+        tool_versions=tool_versions,
+    )
+    report["manifest"] = manifest.relative_to(directory).as_posix()
+    report["manifest_errors"] = verify_manifest(manifest, require_provenance=True)
+    if report["manifest_errors"]:
+        report["status"] = "failed"
+    return report
+
+
 def _download_archive(
     job_url: str, token: str, job_directory: Path, records: list[dict[str, Any]]
 ) -> None:
@@ -563,7 +637,7 @@ def run_archive_smoke(
     try:
         _write_config(source_config, source.database, token, storage=source, calculix=calculix)
         _write_config(target_config, target.database, token, storage=target, calculix=calculix)
-        with _live_server(source_config) as base_url:
+        with _solver_server(source_config, source.database, token) as base_url:
             submitted = _fetch_json(
                 f"{base_url}/api/v1/jobs", token, status=202, body={"request": _ARCHIVE_REQUEST}
             )
@@ -614,7 +688,7 @@ def run_archive_smoke(
         if not checks["recovery_drill"]:
             raise RuntimeError("冷恢复演练失败，见 recovery/recovery-drill.json。")
         report["recovery"] = {key: drill[key] for key in ("rpo", "rto", "artifacts")}
-        with _live_server(target_config) as base_url:
+        with _solver_server(target_config, target.database, token) as base_url:
             url = f"{base_url}/api/v1/jobs/{job_id}"
             recovered = _fetch_json(url, token)
             checks["restored_job"] = (
@@ -626,26 +700,21 @@ def run_archive_smoke(
             checks["restored_manifest"] = _fetch_json(f"{url}/evidence", token)["valid"] is True
             _download_archive(url, token, target.database.parent / "jobs" / job_id, records)
             checks["target_downloads"] = True
-        _checkpoint_database(target.database)
     except Exception as exc:
         report["error"] = redact_sensitive_text(str(exc), extra_secrets=(token,))
     report["status"] = (
         "passed" if checks and all(checks.values()) and "error" not in report else "failed"
     )
     report["finished_at"] = datetime.now(timezone.utc).isoformat()
-    atomic_json(output_dir / "studio-archive.json", report)
-    manifest = write_manifest(
+    return _solver_evidence(
         output_dir,
-        status=report["status"],
-        details=report,
+        "studio-archive.json",
+        report,
+        (source.database, target.database),
         config_paths={"studio_source": source_config, "studio_target": target_config},
         tool_commands={"calculix": calculix},
         tool_versions={"calculix": solver_version, "s3_service": storage_version},
     )
-    report["manifest_errors"] = verify_manifest(manifest, require_provenance=True)
-    if report["manifest_errors"]:
-        report["status"] = "failed"
-    return report
 
 
 def _verified_download(
@@ -974,14 +1043,11 @@ def _check_structured_job(
         {int(label): (point[0], point[1], point[2]) for label, point in nodes.items()},
         {(int(label), dof) for label in support for dof in range(1, 4)},
     )
-    # CalculiX 的平衡基于 INP 中实际写入的节点力；Abaqus 的评价使用案例声明的合力。
-    compiled_loads = (
-        parse_cload_steps(list(iter_inp_cards(input_deck.decode("utf-8").splitlines())))
-        if submission.solver == "calculix"
-        else None
+    compiled_loads = case_cload_steps(
+        list(iter_inp_cards(input_deck.decode("utf-8").splitlines())),
+        ordered_steps,
+        submission.solver,
     )
-    if compiled_loads is not None and len(compiled_loads) != len(ordered_steps):
-        raise RuntimeError("INP 节点载荷未覆盖全部分析步。")
     elapsed = 0.0
     end_times = {}
     for step in ordered_steps:
@@ -1032,21 +1098,19 @@ def _check_structured_job(
             raise RuntimeError(f"{step.step_id} 卸载后的全网格位移未回到零公差内。")
         reactions = native["reaction_force"]["values"]
         specified_force = model.loads[0].magnitude * step.load_scale
-        applied = (specified_force, 0.0, 0.0)
-        if compiled_loads is not None:
-            step_loads = compiled_loads[step.sequence - 1]
-            if any(
-                str(label) not in nodes
-                or (vector != (0.0, 0.0, 0.0) and nodes[str(label)][0] != length)
-                or vector[1:] != (0.0, 0.0)
-                for label, vector in step_loads.items()
-            ):
-                raise RuntimeError(f"{step.step_id} 的节点力不在加载端面或不沿 X 轴。")
-            axial_force = math.fsum(vector[0] for vector in step_loads.values())
-            # INP 使用 12 位有效数字；核对声明载荷后以实际写入的合力计算残差。
-            if not math.isclose(axial_force, specified_force, rel_tol=5e-12, abs_tol=1e-10):
-                raise RuntimeError(f"{step.step_id} 的 INP 合力与案例载荷不一致。")
-            applied = (axial_force, 0.0, 0.0)
+        step_loads = compiled_loads[step.sequence - 1]
+        if any(
+            str(label) not in nodes
+            or (vector != (0.0, 0.0, 0.0) and nodes[str(label)][0] != length)
+            or vector[1:] != (0.0, 0.0)
+            for label, vector in step_loads.items()
+        ):
+            raise RuntimeError(f"{step.step_id} 的节点力不在加载端面或不沿 X 轴。")
+        axial_force = math.fsum(vector[0] for vector in step_loads.values())
+        if not math.isclose(axial_force, specified_force, rel_tol=5e-12, abs_tol=1e-10):
+            raise RuntimeError(f"{step.step_id} 的 INP 合力与案例载荷不一致。")
+        # 生产评价分别用 CalculiX 输入节点力或 Abaqus 案例声明合力。
+        applied = (axial_force if submission.solver == "calculix" else specified_force, 0.0, 0.0)
         reaction = tuple(
             math.fsum(reactions[label][axis] for label in support) for axis in range(3)
         )
@@ -1238,7 +1302,7 @@ def run_structured_smoke(
                 backend: StructuredCaseInput(case=case, solver=backend) for backend in backends
             }
             with (
-                _live_server(config) as base_url,
+                _solver_server(config, database, token) as base_url,
                 StudioClient(f"{base_url}/api/v1", api_key=token) as client,
             ):
                 # 两端均通过预算和案例预检后才占用许可证与计算资源。
@@ -1276,8 +1340,8 @@ def run_structured_smoke(
                     str(label): list(point) for label, point in reactions["calculix"].nodes.items()
                 },
             )
-            _checkpoint_database(database)
             if scope == "solve-and-recovery":
+                _checkpoint_database(database)
                 drill = run_recovery_drill(
                     database, output_dir / "recovery", rto_target_seconds=60, rpo_max_lost_jobs=0
                 )
@@ -1294,7 +1358,7 @@ def run_structured_smoke(
                 restored_config = Path(temp) / "restored.json"
                 _write_config(restored_config, restored_path, token)
                 with (
-                    _live_server(restored_config) as base_url,
+                    _solver_server(restored_config, restored_path, token) as base_url,
                     StudioClient(f"{base_url}/api/v1", api_key=token) as client,
                 ):
                     for backend, record in results.items():
@@ -1332,7 +1396,6 @@ def run_structured_smoke(
                         ):
                             raise RuntimeError("浏览器记录与恢复后的结构化作业不一致。")
                         report["browser"] = {"status": "passed", "backends": observed}
-                _checkpoint_database(restored_path)
             report["status"] = (
                 report["reaction_comparison"]["status"]
                 if report["comparison"]["status"] == "passed"
@@ -1340,11 +1403,13 @@ def run_structured_smoke(
             )
         except Exception as exc:
             report["error"] = redact_sensitive_text(str(exc), extra_secrets=(token,))
-        atomic_json(output_dir / "studio-structured.json", report)
-        manifest = write_manifest(
+        return _solver_evidence(
             output_dir,
-            status=report["status"],
-            details=report,
+            "studio-structured.json",
+            report,
+            (database, output_dir / "recovery/restore/jobs.sqlite3")
+            if scope == "solve-and-recovery"
+            else (database,),
             config_paths={"studio": config} if config.is_file() else None,
             tool_commands={
                 "calculix": calculix,
@@ -1353,10 +1418,6 @@ def run_structured_smoke(
             },
             tool_versions={name: record["version"] for name, record in results.items()},
         )
-    report["manifest_errors"] = verify_manifest(manifest, require_provenance=True)
-    if report["manifest_errors"]:
-        report["status"] = "failed"
-    return report
 
 
 _CAD_LENGTH = 20.0
@@ -2018,7 +2079,7 @@ def run_cad_smoke(
             _write_cad_fixture(source, partitioned=partitioned)
             _write_config(config, database, token, calculix=calculix, abaqus=abaqus)
             with (
-                _live_server(config) as base_url,
+                _solver_server(config, database, token) as base_url,
                 StudioClient(f"{base_url}/api/v1", api_key=token) as client,
             ):
                 preview = client.inspect_cad(source)
@@ -2109,7 +2170,7 @@ def run_cad_smoke(
             restored_config = temp / "restored.json"
             _write_config(restored_config, restored_path, token)
             with (
-                _live_server(restored_config) as base_url,
+                _solver_server(restored_config, restored_path, token) as base_url,
                 StudioClient(f"{base_url}/api/v1", api_key=token) as client,
             ):
                 for backend, record in backends.items():
@@ -2141,24 +2202,19 @@ def run_cad_smoke(
                             restored_job_id=record["job_id"],
                         )
                         report["browser"].setdefault("restored_native_fields", {})[backend] = native
-            _checkpoint_database(restored_path)
             report["recovery"] = {key: drill[key] for key in ("status", "rpo", "rto", "artifacts")}
             report["status"] = report["reaction_comparison"]["status"]
-        except (KeyError, OSError, RuntimeError, ValueError) as exc:
+        except Exception as exc:
             report["error"] = redact_sensitive_text(str(exc), extra_secrets=(token,))
-        atomic_json(output_dir / "studio-cad.json", report)
-        manifest = write_manifest(
+        return _solver_evidence(
             output_dir,
-            status=report["status"],
-            details=report,
+            "studio-cad.json",
+            report,
+            (database, output_dir / "recovery/restore/jobs.sqlite3"),
             config_paths={"studio": config} if config.is_file() else None,
             tool_commands={"calculix": calculix, "abaqus": abaqus},
             tool_versions={name: record["version"] for name, record in backends.items()},
         )
-    report["manifest_errors"] = verify_manifest(manifest, require_provenance=True)
-    if report["manifest_errors"]:
-        report["status"] = "failed"
-    return report
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -6,6 +6,7 @@ import json
 import math
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -860,6 +861,117 @@ def test_mesh_transfer_counts_target_locations_for_all_frames() -> None:
         set(row["part_ids"]) == {_LOWER, _PART} and row["source_weights"] == (("2", 1.0),)
         for row in shared
     )
+
+
+def test_partition_energy_uses_native_and_mapped_volumes() -> None:
+    coarse, refined = _mixed_tetrahedra()
+
+    def compare() -> MeshTransferReport:
+        return compare_backend_mesh_fields(
+            coarse,
+            refined,
+            displacement_tolerance=_TRANSFER_U_TOLERANCE,
+            element_tolerance=_ELEMENT_TOLERANCE,
+            energy_tolerance=_TRANSFER_U_TOLERANCE,
+        )
+
+    matched = compare()
+    assert matched.status == "passed"
+    for frame, scale in zip(matched.frames, (1.0, 0.25, 0.0), strict=True):
+        assert frame.partition_energy is not None
+        for part, density in ((_PART, 0.01), (_LOWER, 0.04)):
+            balance = frame.partition_energy[part]
+            assert balance.status == "passed"
+            for integral in (balance.source_native, balance.mapped, balance.target_native):
+                assert integral.energy_n_mm == pytest.approx(scale * density / 6)
+                assert integral.volume_mm3 == pytest.approx(1 / 6)
+                assert integral.valid == integral.planned
+    # 目标域厚度减半，各点密度相同，但积分只保留一半能量。
+    refined["nodes"] = {n: (x, y, z / 2) for n, (x, y, z) in refined["nodes"].items()}
+    _refresh_mesh_binding(refined)
+    for native in refined["field_history"]:
+        if native["frame_role"] == "solution":
+            displacement = native["displacement"]
+            native["displacement"] = {
+                **displacement,
+                "values": {n: [x, y, z / 2] for n, (x, y, z) in displacement["values"].items()},
+            }
+            coords = native["coordinates_ip"]
+            native["coordinates_ip"] = {
+                **coords,
+                "values": {n: (x, y, z / 2) for n, (x, y, z) in coords["values"].items()},
+            }
+    mismatch = compare()
+    assert mismatch.status == "failed"
+    full = mismatch.frames[0]
+    assert all(field.status == "passed" for field in full.fields.values())
+    assert full.partition_energy is not None
+    for balance in full.partition_energy.values():
+        assert balance.status == "failed"
+        assert balance.conservation_error is not None
+        assert balance.conservation_error.relative == pytest.approx(0.5)
+
+
+def test_partition_energy_exposes_incomplete_mapping() -> None:
+    coarse, refined = _mixed_tetrahedra()
+    report = compare_backend_mesh_fields(
+        refined,
+        coarse,
+        displacement_tolerance=_TRANSFER_U_TOLERANCE,
+        element_tolerance=_ELEMENT_TOLERANCE,
+        energy_tolerance=_TRANSFER_U_TOLERANCE,
+    )
+    full = report.frames[0].partition_energy
+    assert full is not None
+    upper = full[_PART]
+    assert upper.source_native.status == upper.target_native.status == "complete"
+    assert upper.status == "unverified" and upper.conservation_error is None
+    assert upper.mapped.valid == 0 and upper.mapped.planned == 1
+    assert upper.mapped.energy_n_mm is None
+    assert full[_LOWER].status == "passed"
+
+
+def test_transfer_summary_preserves_the_full_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    coarse, refined = _mixed_tetrahedra()
+
+    def archive(path: Path, backend: str, _quality: float) -> SimpleNamespace:
+        return SimpleNamespace(
+            result=coarse if backend == "calculix" else refined,
+            summary={"manifest": path.name},
+            mesh=None,
+        )
+
+    monkeypatch.setattr("scripts.compare_backends.read_cad_result_archive", archive)
+    displacement = tmp_path / "u.json"
+    element = tmp_path / "element.json"
+    displacement.write_text(_TRANSFER_U_TOLERANCE.model_dump_json(), encoding="utf-8")
+    element.write_text(_ELEMENT_TOLERANCE.model_dump_json(), encoding="utf-8")
+    args = [
+        "transfer",
+        "--source-manifest",
+        "source.json",
+        "--source-backend",
+        "calculix",
+        "--target-manifest",
+        "target.json",
+        "--target-backend",
+        "abaqus",
+        "--displacement-tolerances",
+        str(displacement),
+        "--element-tolerances",
+        str(element),
+        "--energy-tolerance",
+        "1e-10",
+        "1e-8",
+    ]
+    full, summary = tmp_path / "full", tmp_path / "summary"
+    assert compare_cli([*args, "--output-dir", str(full)]) == 0
+    assert compare_cli([*args, "--summary-only", "--output-dir", str(summary)]) == 0
+    assert (full / "samples.jsonl").stat().st_size > 0
+    assert {p.name for p in summary.iterdir()} == {"manifest.json", "transfer.json"}
+    assert (full / "transfer.json").read_bytes() == (summary / "transfer.json").read_bytes()
 
 
 def test_mesh_transfer_preserves_direction_and_source_interface() -> None:

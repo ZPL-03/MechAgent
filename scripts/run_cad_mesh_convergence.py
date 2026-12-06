@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import shutil
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -35,7 +37,7 @@ from mechagent.core.cad_stress import (  # noqa: E402
 )
 from mechagent.core.compare import SampledElementTolerance  # noqa: E402
 from mechagent.core.exceptions import SolverError  # noqa: E402
-from mechagent.core.field_sampling import CommonPointPlan  # noqa: E402
+from mechagent.core.field_sampling import CommonPointPlan, mean_nodal_ux  # noqa: E402
 from mechagent.core.mesher import MeshConfig  # noqa: E402
 from mechagent.core.models import ElementType, SimulationCase  # noqa: E402
 from mechagent.core.results import compute_cad_continuum_digest  # noqa: E402
@@ -105,7 +107,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--timeout", type=int, default=3600)
     args = parser.parse_args(arguments)
-    args.case_id = args.case_id or ("CAD-HOLE-BOX" if args.generate_hole_box else "CAD-BOX")
 
     generator_count = int(args.generate_box) + int(args.generate_hole_box)
     if args.cad is None and generator_count != 1:
@@ -118,21 +119,29 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--reference-tolerance 必须同时指定 --reference。")
     if args.output_dir.exists():
         parser.error(f"输出目录已存在，拒绝覆盖: {args.output_dir}")
-    if args.stabilization_tolerance <= 0:
-        parser.error("--stabilization-tolerance 必须为正数。")
-    if args.quality_threshold < 0:
-        parser.error("--quality-threshold 必须为非负数。")
+    if not math.isfinite(args.stabilization_tolerance) or args.stabilization_tolerance <= 0:
+        parser.error("--stabilization-tolerance 必须为有限正数。")
+    if not 0 <= args.quality_threshold <= 1:
+        parser.error("--quality-threshold 必须在 [0, 1] 内。")
+    if args.reference is not None and not math.isfinite(args.reference):
+        parser.error("--reference 必须为有限数值。")
+    if args.reference_tolerance is not None and (
+        not math.isfinite(args.reference_tolerance) or args.reference_tolerance < 0
+    ):
+        parser.error("--reference-tolerance 必须为有限非负数。")
 
-    geometry_kind = "hole-box" if args.generate_hole_box else "box"
-    seeds = tuple(args.seed_size or _DEFAULT_SEEDS[geometry_kind])
-    if len(seeds) < 2 or any(seed <= 0 for seed in seeds):
-        parser.error("至少需要两个正的 --seed-size。")
+    geometry_kind = "imported" if args.cad else ("hole-box" if args.generate_hole_box else "box")
+    args.case_id = args.case_id or f"CAD-{geometry_kind.upper()}"
+    seeds = tuple(args.seed_size or _DEFAULT_SEEDS["hole-box" if args.generate_hole_box else "box"])
+    if len(seeds) < 2 or any(not math.isfinite(seed) or seed <= 0 for seed in seeds):
+        parser.error("至少需要两个有限正数 --seed-size。")
     if any(left <= right for left, right in zip(seeds, seeds[1:], strict=False)):
         parser.error("--seed-size 必须按从粗到细严格递减。")
     args.output_dir.mkdir(parents=True)
 
-    source = _source_path(args.cad, args.output_dir, args.generate_box, args.generate_hole_box)
+    source: Path | None = None
     try:
+        source = _source_path(args.cad, args.output_dir, args.generate_box, args.generate_hole_box)
         analysis, params, contract_digest, local_digest = _prepare_case(args, source)
         runs = _run_sizes(
             args,
@@ -160,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         details = {
             **report.model_dump(mode="json"),
             "geometry_kind": geometry_kind,
-            "source": str(source),
+            "source": source.name,
             "solid_bounds_mm": list(_SOLID_BOUNDS) if geometry_kind == "box" else None,
         }
         _write_json(args.output_dir / "convergence.json", details)
@@ -178,9 +187,10 @@ def main(argv: list[str] | None = None) -> int:
             "status": "failed",
             "case_id": args.case_id,
             "geometry_kind": geometry_kind,
-            "source": str(source),
             "error": str(exc),
         }
+        if source is not None:
+            details["source"] = source.name
         if isinstance(exc, CADMeshRunError):
             details["completed_runs"] = [item.model_dump(mode="json") for item in exc.runs]
             details["failed_seed_size"] = exc.failed_seed
@@ -378,7 +388,9 @@ def _source_path(
     generate_hole_box: bool,
 ) -> Path:
     if cad is not None:
-        source = cad.resolve()
+        # 几何分析与每档网格共用归档副本，后续复算只需读取该目录。
+        source = output_dir / f"geometry{cad.suffix.lower()}"
+        shutil.copyfile(cad, source)
     else:
         source = output_dir / ("hole_box.step" if generate_hole_box else "box.step")
         _write_fixture_geometry(source, "box" if generate_box else "hole_box")
@@ -468,6 +480,7 @@ def _run_sizes(
             ).run_case(solve_case)
             if not result.get("success"):
                 raise RuntimeError(str(result.get("error") or result.get("error_message")))
+            _write_json(run_dir / "result.json", result)
             value = _end_face_mean_ux(result, mesh.metadata)
             mesh_hash = sha256(mesh.mesh_file)
             run_topology_digest = mesh.metadata.get("topology_digest")
@@ -476,7 +489,6 @@ def _run_sizes(
             region_node_sets = mesh.metadata.get("region_node_sets")
             if not isinstance(region_node_sets, dict) or not region_node_sets:
                 raise ValueError("CAD 网格结果缺少 region_node_sets。")
-            _write_json(run_dir / "result.json", result)
             _write_json(
                 run_dir / "run.json",
                 {
@@ -497,8 +509,8 @@ def _run_sizes(
                     value=value,
                     node_count=int(mesh.metadata.get("node_count", 0)),
                     element_count=int(mesh.metadata.get("element_count", 0)),
-                    quality_metric=str(mesh.metadata.get("quality_metric", "")),
-                    min_quality=float(mesh.quality.get("min_sicn", 0.0)),
+                    quality_metric=mesh.metadata["quality_metric"],
+                    min_quality=mesh.quality["min_sicn"],
                     quality_threshold=args.quality_threshold,
                     mesh_sha256=mesh_hash,
                     source_sha256=source_hash,
@@ -522,20 +534,11 @@ def _run_sizes(
 def _end_face_mean_ux(result: dict[str, Any], metadata: dict[str, Any]) -> float:
     fields = result.get("fields")
     displacement = fields.get("displacement") if isinstance(fields, dict) else None
-    values = displacement.get("values") if isinstance(displacement, dict) else None
     regions = metadata.get("region_node_sets")
     node_ids = regions.get("end_face") if isinstance(regions, dict) else None
-    if not isinstance(values, dict) or not isinstance(node_ids, list) or not node_ids:
-        raise ValueError("CAD 收敛结果缺少 end_face 位移场或区域节点集合。")
-    ux_values: list[float] = []
-    for node_id in node_ids:
-        vector = values.get(str(node_id))
-        if not isinstance(vector, list) or not vector:
-            continue
-        ux_values.append(float(vector[0]))
-    if not ux_values:
-        raise ValueError("end_face 区域没有可用的 ux 结果。")
-    return sum(ux_values) / len(ux_values)
+    if not isinstance(node_ids, list):
+        raise ValueError("CAD 收敛结果缺少 end_face 区域节点集合。")
+    return mean_nodal_ux(displacement, node_ids)
 
 
 def _write_json(path: Path, payload: object) -> None:

@@ -94,6 +94,30 @@ class BoundaryDisplacementReport(BaseModel):
     max_distance_mm: float | None
 
 
+class EnergyIntegral(BaseModel):
+    """一个材料分区的离散体积与应变能。积分点缺项时保留覆盖数。"""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    status: Literal["complete", "incomplete", "overflow"]
+    planned: int
+    valid: int
+    volume_mm3: float | None
+    energy_n_mm: float | None
+
+
+class PartitionEnergyBalance(BaseModel):
+    """比较源场在两套网格上的积分，目标原生场独立列出。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: _Status
+    source_native: EnergyIntegral
+    mapped: EnergyIntegral
+    target_native: EnergyIntegral
+    conservation_error: SampledFieldError | None
+
+
 class TransferFrameReport(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
@@ -104,6 +128,7 @@ class TransferFrameReport(BaseModel):
     target_time: float
     fields: dict[str, TransferFieldReport]
     boundary_displacement: BoundaryDisplacementReport | None = None
+    partition_energy: dict[str, PartitionEnergyBalance] | None = None
 
 
 class MeshTransferReport(BaseModel):
@@ -111,7 +136,7 @@ class MeshTransferReport(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal[1, 2] = 2
+    schema_version: Literal[1, 2, 3] = 3
     status: _Status
     source: TransferMeshIdentity | None = None
     target: TransferMeshIdentity | None = None
@@ -119,6 +144,7 @@ class MeshTransferReport(BaseModel):
     cad_continuum_digest: str | None = None
     displacement_tolerance: FieldErrorTolerance
     element_tolerance: SampledElementTolerance
+    energy_tolerance: FieldErrorTolerance | None = None
     boundary_distance_mm: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     frames: list[TransferFrameReport] = Field(default_factory=list)
     issues: list[dict[str, Any]] = Field(default_factory=list)
@@ -241,6 +267,60 @@ class _TargetPoint:
 
 
 @dataclass
+class _EnergyIntegral:
+    planned: int = 0
+    valid: int = 0
+    volume: float = 0.0
+    energy: float = 0.0
+    correction: float = 0.0
+
+    def add(self, measure: float, density: SampledFieldValue | None) -> None:
+        self.planned += 1
+        self.volume += measure
+        if isinstance(density, float):
+            self.valid += 1
+            # 补偿求和保留小单元贡献，每个分区只维护累加值。
+            term = density * measure - self.correction
+            total = self.energy + term
+            self.correction = (total - self.energy) - term
+            self.energy = total
+
+    def result(self) -> EnergyIntegral:
+        finite = math.isfinite(self.energy) and math.isfinite(self.volume)
+        complete = finite and self.planned > 0 and self.valid == self.planned
+        return EnergyIntegral(
+            status="overflow" if not finite else "complete" if complete else "incomplete",
+            planned=self.planned,
+            valid=self.valid,
+            volume_mm3=self.volume if math.isfinite(self.volume) else None,
+            energy_n_mm=self.energy if complete else None,
+        )
+
+
+@dataclass
+class _PartitionEnergy:
+    source: _EnergyIntegral = field(default_factory=_EnergyIntegral)
+    mapped: _EnergyIntegral = field(default_factory=_EnergyIntegral)
+    target: _EnergyIntegral = field(default_factory=_EnergyIntegral)
+
+    def balance(self, tolerance: FieldErrorTolerance) -> PartitionEnergyBalance:
+        source, mapped, target = self.source.result(), self.mapped.result(), self.target.result()
+        error = _field_error(source.energy_n_mm, mapped.energy_n_mm)
+        status: _Status = "unverified"
+        if "overflow" in (source.status, mapped.status):
+            status = "failed"
+        elif error is not None:
+            status = "passed" if tolerance.accepts(error) else "failed"
+        return PartitionEnergyBalance(
+            status=status,
+            source_native=source,
+            mapped=mapped,
+            target_native=target,
+            conservation_error=error,
+        )
+
+
+@dataclass
 class _Frame:
     sequence: int
     step_id: str
@@ -250,6 +330,7 @@ class _Frame:
     target_displacement: Any
     source_points: ElementFieldSampler
     target_points: ElementFieldSampler
+    energy: dict[str, _PartitionEnergy] = field(default_factory=dict)
     boundary_tally: _Tally | None = None
     boundary_max_distance_mm: float | None = None
     totals: dict[str, _Tally] = field(default_factory=lambda: {name: _Tally() for name in _UNITS})
@@ -257,7 +338,7 @@ class _Frame:
         default_factory=lambda: {name: {} for name in _UNITS}
     )
 
-    def report(self) -> TransferFrameReport:
+    def report(self, energy_tolerance: FieldErrorTolerance | None) -> TransferFrameReport:
         fields = {}
         for name, tally in self.totals.items():
             weighted = name != _DISPLACEMENT
@@ -277,6 +358,14 @@ class _Frame:
             source_time=self.source_time,
             target_time=self.target_time,
             fields=fields,
+            partition_energy=(
+                {
+                    part: tally.balance(energy_tolerance)
+                    for part, tally in sorted(self.energy.items())
+                }
+                if energy_tolerance is not None
+                else None
+            ),
             boundary_displacement=(
                 BoundaryDisplacementReport(
                     status=self.boundary_tally.status,
@@ -298,6 +387,7 @@ def compare_backend_mesh_fields(
     source_mesh: CADStaticBoundaries | None = None,
     target_mesh: CADStaticBoundaries | None = None,
     boundary_distance_mm: float | None = None,
+    energy_tolerance: FieldErrorTolerance | None = None,
     emit: Callable[[MeshTransferSample], None] | None = None,
 ) -> MeshTransferReport:
     """对照每个目标节点的位移和每个目标积分点的原生单元场。
@@ -314,6 +404,7 @@ def compare_backend_mesh_fields(
         displacement_tolerance=displacement_tolerance,
         element_tolerance=element_tolerance,
         boundary_distance_mm=boundary_distance_mm,
+        energy_tolerance=energy_tolerance,
     )
     meshes, early = _prepare_sampling_meshes(source, target)
     if meshes is None:
@@ -335,7 +426,27 @@ def compare_backend_mesh_fields(
         src = _reference_geometry(source, meshes.left, source_mesh)
         dst = _reference_geometry(target, meshes.right, target_mesh)
         _node_parts(src, "源")
-        source_ips = {point.label for point in _integration_targets(src)}
+        source_ips: set[str] = set()
+        if energy_tolerance is not None:
+            for frame in frames:
+                frame.energy = {
+                    part: _PartitionEnergy()
+                    for part in set(src.parts.values()) | set(dst.parts.values())
+                }
+        for point in _integration_targets(src):
+            source_ips.add(point.label)
+            if energy_tolerance is not None:
+                assert point.element is not None and point.measure is not None
+                for frame in frames:
+                    native = frame.source_points.native(
+                        point.element,
+                        point.ordinal,
+                        point.xyz,
+                        quadratic=src.family is ElementType.C3D10,
+                    )
+                    frame.energy[src.parts[point.element]].source.add(
+                        point.measure, native.values.get("strain_energy_density")
+                    )
         dst_parts = _node_parts(dst, "目标")
         integration_points = tuple(_integration_targets(dst))
         math.fsum(point.measure for point in integration_points if point.measure is not None)
@@ -394,10 +505,21 @@ def compare_backend_mesh_fields(
             _sample_target(
                 point, located, frame, quadratic, thresholds, meshes.right.nodes, emit, boundary
             )
-    report.frames = [frame.report() for frame in frames]
+    report.frames = [frame.report(energy_tolerance) for frame in frames]
     statuses = {
         item.status for frame_result in report.frames for item in frame_result.fields.values()
     }
+    for frame_result in report.frames:
+        if frame_result.partition_energy is not None:
+            statuses.update(balance.status for balance in frame_result.partition_energy.values())
+            if any(
+                balance.target_native.status == "overflow"
+                for balance in frame_result.partition_energy.values()
+            ):
+                report.issues.append(
+                    {"reason": "target_energy_overflow", "step_id": frame_result.step_id}
+                )
+                statuses.add("failed")
     report.status = (
         "failed" if "failed" in statuses else "passed" if statuses == {"passed"} else "unverified"
     )
@@ -532,6 +654,11 @@ def _sample_target(
         b = frame.target_points.native(point.element, point.ordinal, point.xyz, quadratic=quadratic)
         native_xyz = b.integration_point_xyz_mm
         left, right = a.values, b.values
+        if frame.energy:
+            assert point.measure is not None
+            balance = frame.energy[next(iter(point.parts))]
+            balance.mapped.add(point.measure, left.get("strain_energy_density"))
+            balance.target.add(point.measure, right.get("strain_energy_density"))
         issues_left.update(a.field_issues if a.issue is None else dict.fromkeys(names, a.issue))
         issues_right.update(b.field_issues if b.issue is None else dict.fromkeys(names, b.issue))
     errors: dict[str, dict[str, float]] = {}

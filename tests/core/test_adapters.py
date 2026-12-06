@@ -28,6 +28,7 @@ from mechagent.core.adapters.calculix import (
     _parse_frd_data_line,
 )
 from mechagent.core.adapters.calculix_forces import read_cload_steps
+from mechagent.core.adapters.static_inp import case_cload_steps, iter_inp_cards
 from mechagent.core.exceptions import SolverError
 from mechagent.core.executor import (
     AbstractJobExecutor,
@@ -1413,3 +1414,38 @@ def _sum_cload_values(text: str, dof: int) -> float:
 
 def _frd_disp_line(node_id: int, u1: float, u2: float, u3: float) -> str:
     return f" -1{node_id:10d}{u1:12.5E}{u2:12.5E}{u3:12.5E}"
+
+
+@pytest.mark.parametrize(
+    "defect", [None, "name", "increment", "duration", "operation", "duplicate"]
+)
+def test_abaqus_case_loads_match_the_fixed_increment_deck(defect: str | None) -> None:
+    deck = """*STEP, NAME=hold, INC=4, AMPLITUDE=RAMP
+*STATIC, DIRECT
+0.25, 1.
+*CLOAD, OP=NEW
+3, 2, -17.
+*END STEP
+*STEP, NAME=unload, INC=1, AMPLITUDE=RAMP
+*STATIC, DIRECT
+1., 1.
+*CLOAD, OP=NEW
+*END STEP"""
+    steps = [LoadStepSpec(step_id="hold", increments=4), LoadStepSpec(step_id="unload", sequence=2)]
+    if defect:
+        old, new = {
+            "name": ("NAME=hold", "NAME=other"),
+            "increment": ("0.25, 1.", "0.5, 1."),
+            "duration": ("0.25, 1.", "0.25, 2."),
+            "operation": ("OP=NEW", "OP=MOD"),
+            "duplicate": ("3, 2, -17.", "3, 2, -17.\n3, 2, 4."),
+        }[defect]
+        with pytest.raises(ValueError):
+            case_cload_steps(
+                list(iter_inp_cards(deck.replace(old, new).splitlines())), steps, "abaqus"
+            )
+    else:
+        assert case_cload_steps(list(iter_inp_cards(deck.splitlines())), steps, "abaqus") == [
+            {3: (0.0, -17.0, 0.0)},
+            {},
+        ]

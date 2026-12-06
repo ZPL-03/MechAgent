@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import fnmatch
+import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 from argparse import ArgumentParser
@@ -43,7 +46,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             if (evidence := REPO_ROOT / "dist" / name).exists()
         )
-    patterns = [
+    if not args.include_studio_runtime and os.path.lexists(studio_runtime):
+        protected_roots.add(studio_runtime)
+    directory_patterns = [
         "__pycache__",
         ".pytest_cache",
         ".mypy_cache",
@@ -59,7 +64,6 @@ def main(argv: list[str] | None = None) -> int:
         "htmlcov",
         "coverage",
     ]
-    targets = [path for pattern in patterns for path in _iter_repo_paths(pattern) if path.is_dir()]
     file_patterns = [
         ".coverage",
         ".coverage.*",
@@ -80,9 +84,7 @@ def main(argv: list[str] | None = None) -> int:
         "*.swp",
         "*.swo",
     ]
-    targets.extend(
-        path for pattern in file_patterns for path in _iter_repo_paths(pattern) if path.is_file()
-    )
+    targets = list(_cache_targets(protected_roots, directory_patterns, file_patterns))
     targets.extend(
         REPO_ROOT / name
         for name in (
@@ -112,8 +114,8 @@ def main(argv: list[str] | None = None) -> int:
                     if (
                         has_jobs
                         and connection.execute(
-                            "SELECT 1 FROM jobs WHERE status IN "
-                            "('queued','starting','running','cancelling') LIMIT 1"
+                            "SELECT 1 FROM jobs WHERE status IS NULL OR status NOT IN "
+                            "('succeeded','failed','cancelled','interrupted') LIMIT 1"
                         ).fetchone()
                     ):
                         raise RuntimeError(
@@ -127,7 +129,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.include_studio_runtime:
         targets.append(studio_runtime)
     if args.include_runs:
-        targets.append(evidence_root)
+        if studio_runtime in protected_roots:
+            # 作业库与求解证据共用父目录，按子项清理才能保留数据库及其对象。
+            targets.extend(path for path in evidence_root.iterdir() if path != studio_runtime)
+        else:
+            targets.append(evidence_root)
         targets.extend(
             path
             for pattern in ("*.frd", "*.dat", "*.sta", "*.msg")
@@ -152,40 +158,42 @@ def main(argv: list[str] | None = None) -> int:
             raise RuntimeError(f"清理目标内存在求解锁: {path}")
         removable.add(path)
     ordered = sorted(path for path in removable if removable.isdisjoint(path.parents))
+    empty_parents: list[Path] = []
+    for name in ("knowledge", "output"):
+        path = REPO_ROOT / name
+        if (
+            path not in tracked
+            and path.is_dir()
+            and not path.is_symlink()
+            and all(child in removable for child in path.iterdir())
+        ):
+            _ensure_inside_repo(path)
+            empty_parents.append(path)
     if args.dry_run:
-        for path in ordered:
+        for path in [*ordered, *empty_parents]:
             print(path)
     else:
         deleted_count = 0
-        for path in ordered:
+        for path in [*ordered, *empty_parents]:
+            empty_only = path in empty_parents
             try:
-                _remove_path(path)
+                if empty_only:
+                    # 仅删除空目录。预览后若有其他进程写入，保留其文件。
+                    if not path.is_dir() or any(path.iterdir()):
+                        continue
+                    path.rmdir()
+                else:
+                    _remove_path(path)
             except OSError as exc:
                 print(
                     f"清理失败：{path}\n"
                     f"已删除目标数量：{deleted_count}\n"
                     f"错误：{exc}\n"
-                    f"可执行命令：{_powershell_remove_command(path)}",
+                    f"可执行命令：{_powershell_remove_command(path, empty_only=empty_only)}",
                     file=sys.stderr,
                 )
                 return 1
             deleted_count += 1
-        for name in ("knowledge/raw", "knowledge/external", "knowledge", "output"):
-            path = REPO_ROOT / name
-            if path.is_dir() and not any(path.iterdir()) and path not in tracked:
-                _ensure_inside_repo(path)
-                try:
-                    path.rmdir()
-                except OSError as exc:
-                    print(
-                        f"清理失败：{path}\n"
-                        f"已删除目标数量：{deleted_count}\n"
-                        f"错误：{exc}\n"
-                        f"可执行命令：{_powershell_remove_command(path)}",
-                        file=sys.stderr,
-                    )
-                    return 1
-                deleted_count += 1
     return 0
 
 
@@ -196,9 +204,9 @@ def _remove_path(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def _powershell_remove_command(path: Path) -> str:
+def _powershell_remove_command(path: Path, *, empty_only: bool = False) -> str:
     literal = str(path).replace("'", "''")
-    suffix = " -Force -Recurse" if path.is_dir() else " -Force"
+    suffix = " -Force -Recurse" if not empty_only and path.is_dir() else " -Force"
     return f"Remove-Item -LiteralPath '{literal}'{suffix}"
 
 
@@ -209,6 +217,49 @@ def _tracked_paths() -> set[Path]:
         ["git", "-C", str(REPO_ROOT), "ls-files", "-z"], capture_output=True, check=True
     )
     return {REPO_ROOT / name for name in result.stdout.decode("utf-8").split("\0") if name}
+
+
+def _cache_targets(
+    protected: set[Path], directory_patterns: list[str], file_patterns: list[str]
+) -> Iterator[Path]:
+    """单次遍历开发目录，跳过受保护数据及链接指向的目录。"""
+
+    def on_error(exc: OSError) -> None:
+        if not isinstance(exc, FileNotFoundError):
+            raise exc
+
+    for root, names, files in os.walk(REPO_ROOT, onerror=on_error):
+        directory = Path(root)
+        # 虚拟环境的 dist、元数据和数据文件属于已安装软件，连同环境的父目录一起保护。
+        if "pyvenv.cfg" in files or (
+            "conda-meta" in names and (directory / "conda-meta/history").is_file()
+        ):
+            protected.add(directory)
+            names.clear()
+            continue
+        descend = []
+        for name in names:
+            path = directory / name
+            if path in protected:
+                continue
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                continue
+            descend.append(name)
+            if any(fnmatch.fnmatch(name, pattern) for pattern in directory_patterns):
+                yield path
+        names[:] = descend
+        for name in files:
+            if any(fnmatch.fnmatch(name, pattern) for pattern in file_patterns):
+                path = directory / name
+                if path.is_file() and not path.is_symlink():
+                    yield path
 
 
 def _iter_repo_paths(pattern: str) -> Iterator[Path]:

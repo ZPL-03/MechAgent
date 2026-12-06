@@ -29,8 +29,8 @@ from mechagent.core.adapters.calculix import (  # noqa: E402
     CalculiXAdapter,
     read_frd_tetrahedra,
 )
-from mechagent.core.adapters.calculix_forces import read_cload_steps  # noqa: E402
 from mechagent.core.adapters.gmsh_cad_mesh import GmshCADInpMesher  # noqa: E402
+from mechagent.core.adapters.static_inp import case_cload_steps, iter_inp_cards  # noqa: E402
 from mechagent.core.cad import GeometryCandidate  # noqa: E402
 from mechagent.core.cad_mesh import (  # noqa: E402
     Tetrahedron,
@@ -431,6 +431,7 @@ def main(argv: list[str] | None = None) -> int:
                 solver_case,
                 solver_mesh,
                 benchmark=benchmark,
+                backend=name,
             )
             checks[f"{name}_acceptance"] = runs[name]["status"] == "passed"
             if version := runs[name]["result"].get("solver_version"):
@@ -837,6 +838,7 @@ def _run_backend(
     mesh: MeshResult,
     *,
     benchmark: _Benchmark | None,
+    backend: str,
 ) -> dict[str, Any]:
     try:
         result = solver.run_case(case)
@@ -846,12 +848,12 @@ def _run_backend(
         if result.get("success") is not True:
             return {"status": "failed", "result": result}
         if benchmark == "pressure_sector":
-            evaluation = _evaluate_pressure_sector(result, case, mesh)
+            evaluation = _evaluate_pressure_sector(result, case, mesh, backend)
         elif benchmark == "material_partition":
-            evaluation = _evaluate_material_partition(result, case, mesh)
+            evaluation = _evaluate_material_partition(result, case, mesh, backend)
         elif benchmark is not None:
             evaluation = _evaluate_face_benchmark(
-                result, case, mesh, perforated=benchmark == "perforated"
+                result, case, mesh, backend, perforated=benchmark == "perforated"
             )
         else:
             model = case.to_step_model_params(case.load_steps[0].step_id)
@@ -902,7 +904,12 @@ def _face_benchmark_params(params: ModelParams, *, perforated: bool) -> ModelPar
 
 
 def _evaluate_face_benchmark(
-    result: dict[str, Any], case: SimulationCase, mesh: MeshResult, *, perforated: bool
+    result: dict[str, Any],
+    case: SimulationCase,
+    mesh: MeshResult,
+    backend: str,
+    *,
+    perforated: bool,
 ) -> dict[str, Any]:
     """用均匀应力解检查位移、载荷合力和反力，面积独立于网格计算。"""
 
@@ -931,7 +938,7 @@ def _evaluate_face_benchmark(
     field_tolerance = 0.02 if perforated else 0.001
     area_checks = _area_checks(case, mesh, reference_areas, area_tolerance)
     step_checks: dict[str, dict[str, Any]] = {}
-    for step, frame, actual_force in _step_samples(result, case):
+    for step, frame, actual_force in _step_samples(result, case, backend):
         model = case.to_step_model_params(step.step_id)
         balance = evaluate_reaction_balance(
             {**result, "fields": frame}, model, tolerance=_EQUILIBRIUM_TOLERANCE
@@ -1026,7 +1033,7 @@ def _area_checks(
 
 
 def _step_samples(
-    result: dict[str, Any], case: SimulationCase
+    result: dict[str, Any], case: SimulationCase, backend: str
 ) -> Iterator[tuple[LoadStepSpec, dict[str, Any], Vec3]]:
     """从原始求解帧和 INP 读取每步工程评价所需的数据。"""
 
@@ -1035,9 +1042,8 @@ def _step_samples(
     ]
     if len(decks) != 1:
         raise ValueError("分析必须保留唯一的求解输入 INP。")
-    compiled_loads = read_cload_steps(decks[0])
-    if len(compiled_loads) != len(case.load_steps):
-        raise ValueError("求解输入的载荷步数与案例不一致。")
+    cards = list(iter_inp_cards(decks[0].read_text(encoding="utf-8").splitlines()))
+    compiled_loads = case_cload_steps(cards, case.load_steps, backend)
     for frame in case_end_frames(
         case, result.get("field_history"), output_schedule_time_rtol=5.1e-6
     ):
@@ -1121,7 +1127,7 @@ def _pressure_sector_case(candidate: GeometryCandidate, seed_size: float) -> Sim
 
 
 def _evaluate_pressure_sector(
-    result: dict[str, Any], case: SimulationCase, mesh: MeshResult
+    result: dict[str, Any], case: SimulationCase, mesh: MeshResult, backend: str
 ) -> dict[str, Any]:
     """用 Lamé 平面应变解核对曲面压力的位移、应力、总内能和输入合力。"""
 
@@ -1158,7 +1164,7 @@ def _evaluate_pressure_sector(
         )
 
     steps: dict[str, dict[str, Any]] = {}
-    for step, frame, actual_force in _step_samples(result, case):
+    for step, frame, actual_force in _step_samples(result, case, backend):
         scale = step.load_scale
         pressure = _SECTOR_PRESSURE * scale
         displacement = frame["displacement"]["values"]
@@ -1328,7 +1334,7 @@ def _material_partition_case(candidate: GeometryCandidate, seed_size: float) -> 
 
 
 def _evaluate_material_partition(
-    result: dict[str, Any], case: SimulationCase, mesh: MeshResult
+    result: dict[str, Any], case: SimulationCase, mesh: MeshResult, backend: str
 ) -> dict[str, Any]:
     """按各段轴向应变和共节点位移解析解核对每步结果。"""
 
@@ -1369,7 +1375,7 @@ def _evaluate_material_partition(
     full_force = _PARTITION_TRACTION * area
     limits = {"displacement_mm": 2.0e-8, "stress_mpa": 2.0e-3, "energy_n_mm": 2.0e-6}
     steps: dict[str, dict[str, Any]] = {}
-    for step, frame, input_force in _step_samples(result, case):
+    for step, frame, input_force in _step_samples(result, case, backend):
         scale = step.load_scale
         force = full_force * scale
         expected_stress = _PARTITION_TRACTION * scale

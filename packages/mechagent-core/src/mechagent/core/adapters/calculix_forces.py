@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mechagent.core.adapters.static_inp import InpCard, fixed_translation_axes, iter_inp_cards
+from mechagent.core.adapters.static_inp import (
+    InpCard,
+    fixed_translation_axes,
+    iter_inp_cards,
+    nodal_cload_components,
+)
 from mechagent.core.cad_mesh import native_node_matches
 
 Vec3 = tuple[float, float, float]
@@ -76,19 +81,7 @@ def _load_steps(cards: list[InpCard]) -> list[_LoadStep]:
             if not math.isfinite(duration) or duration <= 0.0:
                 raise ValueError("CalculiX 静力步时长必须是正有限数。")
         elif name == "*CLOAD" and running and options == ("OP=NEW",) and loads is None:
-            components: dict[int, list[float]] = {}
-            seen: set[tuple[int, int]] = set()
-            for row in rows:
-                label, dof, magnitude = row.split(",")
-                node, axis, value = int(label), int(dof), float(magnitude)
-                if (
-                    not (node > 0 and 1 <= axis <= 3 and math.isfinite(value))
-                    or (node, axis) in seen
-                ):
-                    raise ValueError("CalculiX 节点载荷标签、方向或数值无效。")
-                seen.add((node, axis))
-                components.setdefault(node, [0.0, 0.0, 0.0])[axis - 1] = value
-            loads = {node: (values[0], values[1], values[2]) for node, values in components.items()}
+            loads = nodal_cload_components(rows)
         elif name == "*END STEP" and running and duration is not None and loads is not None:
             # 空的 OP=NEW 卡片表示清除前一步载荷，与省略载荷卡片不同。
             end_time += duration

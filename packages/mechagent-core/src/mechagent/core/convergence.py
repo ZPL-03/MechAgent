@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -61,6 +62,22 @@ class MeshConvergenceReport(BaseModel):
         return self
 
 
+def mesh_refinement_failures(levels: Iterable[tuple[int, str | None]]) -> list[str]:
+    """按实际单元数判定是否加密；记录了网格摘要的各档还须互不重复。"""
+    failures: list[str] = []
+    previous = 0
+    seen: set[str] = set()
+    for level, (count, digest) in enumerate(levels, start=1):
+        if count <= previous:
+            failures.append(f"第 {level} 档的单元数 {count} 未超过前一档 {previous}。")
+        if digest is not None:
+            if digest in seen:
+                failures.append(f"第 {level} 档重复使用已有网格。")
+            seen.add(digest)
+        previous = count
+    return failures
+
+
 def evaluate_mesh_convergence(
     *,
     case_id: str,
@@ -87,7 +104,7 @@ def evaluate_mesh_convergence(
     if len(values) < 2:
         raise ValueError("至少需要两个网格尺寸才能计算收敛。")
     points: list[ConvergencePoint] = []
-    failures: list[str] = []
+    failures = mesh_refinement_failures((count, None) for _, _, _, count in values)
     previous: float | None = None
     for seed_size, value, node_count, element_count in values:
         point = ConvergencePoint(

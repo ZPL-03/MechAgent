@@ -311,6 +311,38 @@ def _integer_determinant(
     return a[0] * (y * w - z * v) + a[1] * (z * u - x * w) + a[2] * (x * v - y * u)
 
 
+def _nodal_displacement_values(field: Any) -> dict[str, Any] | None:
+    """读取以毫米表示的全局节点位移，分量顺序为 x、y、z。"""
+    if (
+        not isinstance(field, dict)
+        or field.get("location") != "node"
+        or field.get("unit") != "mm"
+        or field.get("basis", GLOBAL_CARTESIAN) != GLOBAL_CARTESIAN
+        or field.get("components") not in (["ux", "uy", "uz"], ["U1", "U2", "U3"])
+        or not isinstance(values := field.get("values"), dict)
+    ):
+        return None
+    return values
+
+
+def mean_nodal_ux(field: Any, node_ids: list[int]) -> float:
+    """计算指定节点集合的等权平均 x 位移，每个标签须唯一且有完整位移。"""
+    values = _nodal_displacement_values(field)
+    if values is None:
+        raise ValueError("平均位移需要全局坐标系下的三分量节点位移场，单位为 mm。")
+    if not node_ids or any(type(node) is not int or node <= 0 for node in node_ids):
+        raise ValueError("区域节点集合必须包含正整数标签。")
+    if len(set(node_ids)) != len(node_ids):
+        raise ValueError("区域节点集合包含重复标签。")
+    components = []
+    for node in node_ids:
+        vector = _vector(values.get(str(node)))
+        if vector is None:
+            raise ValueError(f"区域节点 {node} 缺少有效的三分量位移。")
+        components.append(vector[0])
+    return math.fsum(components) / len(components)
+
+
 @dataclass(frozen=True)
 class LocatedPoint:
     """点在一个单元内的定位权重，可用于该网格的所有求解帧。"""
@@ -327,20 +359,14 @@ class LocatedPoint:
             return PointDisplacement(issue=self.issue)
         if field is None:
             return PointDisplacement(element_id=self.element_id, issue="displacement_field_missing")
-        if (
-            not isinstance(field, dict)
-            or field.get("location") != "node"
-            or field.get("unit") != "mm"
-            or field.get("basis", GLOBAL_CARTESIAN) != GLOBAL_CARTESIAN
-            or field.get("components") not in (["ux", "uy", "uz"], ["U1", "U2", "U3"])
-            or not isinstance(field.get("values"), dict)
-        ):
+        values = _nodal_displacement_values(field)
+        if values is None:
             return PointDisplacement(
                 element_id=self.element_id, issue="displacement_field_semantics_invalid"
             )
         weighted_values: list[Vec3] = []
         for node, weight in self.node_weights:
-            value = _vector(field["values"].get(node))
+            value = _vector(values.get(node))
             if value is None:
                 return PointDisplacement(
                     element_id=self.element_id, issue="displacement_node_missing_or_invalid"

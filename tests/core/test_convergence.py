@@ -44,3 +44,17 @@ def test_mesh_convergence_rejects_non_decreasing_sizes() -> None:
             reference=14.88,
             reference_tolerance=0.01,
         )
+
+
+def test_matching_reference_with_unchanged_element_count_fails() -> None:
+    report = evaluate_mesh_convergence(
+        case_id="TC-01",
+        quantity="tip_deflection",
+        unit="mm",
+        values=[(40.0, 14.88, 10, 9), (39.0, 14.88, 10, 9)],
+        stabilization_tolerance=0.01,
+        reference=14.88,
+        reference_tolerance=0.01,
+    )
+    assert report.status == "failed"
+    assert "单元数" in report.failure_reasons[0]

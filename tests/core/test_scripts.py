@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -37,6 +38,87 @@ from mechagent.core.models import CoordinateSystem, SimulationCase
 from mechagent.core.results import attach_case_result_fields
 from mechagent.core.validation import BenchmarkResult, tc05_model_params
 from mechagent.evidence import verify_manifest
+from mechagent.runtime.store import JobStore
+
+
+@pytest.mark.parametrize("cancel_available", [True, False])
+def test_solver_smoke_seals_only_terminal_jobs(
+    tmp_path: Path, monkeypatch: MonkeyPatch, cancel_available: bool
+) -> None:
+    database = tmp_path / "runtime" / "jobs.sqlite3"
+    config = tmp_path / "studio.json"
+    studio_http_smoke._write_config(config, database, "test")
+    store = JobStore(database)
+    job = store.submit("TC-01", False, config, max_queued=1)
+    job_id = job["job_id"]
+    url = f"http://studio.test/api/v1/jobs/{job_id}"
+    monkeypatch.setattr(
+        studio_http_smoke, "_live_server", lambda _: nullcontext("http://studio.test")
+    )
+
+    def request(
+        target: str, *, method: str = "GET", token: str, body: dict[str, Any] | None = None
+    ) -> tuple[int, dict[str, Any], dict[str, str]]:
+        assert token == "test"
+        if method == "POST":
+            assert body == {}
+            assert target == f"{url}/cancel"
+            if not cancel_available:
+                return 503, {"code": "unavailable"}, {}
+            store.cancel(job_id)
+            return 202, {}, {}
+        assert target == url
+        return 200, {"status": store.get(job_id)["status"]}, {}
+
+    monkeypatch.setattr(studio_http_smoke, "_request", request)
+    with (
+        pytest.raises((TimeoutError, RuntimeError), match="提交响应超时") as error,
+        studio_http_smoke._solver_server(config, database, "test"),
+    ):
+        raise TimeoutError("提交响应超时")
+    report = studio_http_smoke._solver_evidence(
+        tmp_path,
+        "report.json",
+        {"status": "failed", "error": str(error.value)},
+        (database,),
+        config_paths=None,
+        tool_commands={},
+        tool_versions={},
+    )
+    manifest = tmp_path / report["manifest"]
+    assert report["status"] == "failed"
+    assert report["manifest_errors"] == []
+    if cancel_available:
+        assert manifest == tmp_path / "manifest.json"
+        assert report["error"] == "提交响应超时"
+        assert store.get(job_id)["status"] == "cancelled"
+    else:
+        assert manifest == tmp_path / "diagnostics/manifest.json"
+        assert not (tmp_path / "manifest.json").exists()
+        assert job_id in report["archive_error"]
+        assert "503" in report["error"]
+        # 模拟独立 worker 在验收服务退出后继续写入原始作业目录。
+        assert store.cancel(job_id)
+        (database.parent / "result.json").write_text("{}", encoding="utf-8")
+    assert verify_manifest(manifest, require_provenance=True) == []
+    assert verify_manifest(manifest, require_passed=True)
+
+
+def test_solver_smoke_requires_database_for_success(tmp_path: Path) -> None:
+    database = tmp_path / "jobs.sqlite3"
+    report = studio_http_smoke._solver_evidence(
+        tmp_path,
+        "report.json",
+        {"status": "passed"},
+        (database,),
+        config_paths=None,
+        tool_commands={},
+        tool_versions={},
+    )
+    assert not database.exists()
+    assert report["status"] == "failed"
+    assert report["manifest"] == "diagnostics/manifest.json"
+    assert report["manifest_errors"] == []
 
 
 def test_script_registry_covers_all_root_python_scripts() -> None:

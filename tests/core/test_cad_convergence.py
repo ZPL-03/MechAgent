@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from typing import Any
 
 import pytest
 
@@ -12,6 +13,7 @@ from mechagent.core.cad_convergence import (
     local_size_field_digest,
     region_contract_digest,
 )
+from mechagent.core.field_sampling import mean_nodal_ux
 
 _SOURCE = hashlib.sha256(b"source").hexdigest()
 _TOPOLOGY = hashlib.sha256(b"topology").hexdigest()
@@ -22,8 +24,8 @@ def _run(seed: float, value: float, *, topology: str = _TOPOLOGY) -> CADMeshConv
     return CADMeshConvergenceRun(
         seed_size=seed,
         value=value,
-        node_count=10,
-        element_count=9,
+        node_count=int(800 / seed),
+        element_count=int(2000 / seed),
         quality_metric="min_sicn",
         min_quality=0.45,
         quality_threshold=0.3,
@@ -95,6 +97,50 @@ def test_region_contract_digest_is_order_independent() -> None:
     assert region_contract_digest({"root": {"id": 1}, "end_face": {"id": 2}}) == (
         region_contract_digest({"end_face": {"id": 2}, "root": {"id": 1}})
     )
+
+
+@pytest.mark.parametrize(
+    ("update", "reason"),
+    [
+        ({"mesh_sha256": hashlib.sha256(b"mesh-20.0").hexdigest()}, "重复使用已有网格"),
+        ({"element_count": 99}, "未超过前一档"),
+    ],
+)
+def test_stable_scalar_requires_actual_mesh_refinement(update: dict[str, Any], reason: str) -> None:
+    report = evaluate_cad_mesh_convergence(
+        case_id="CAD-BOX",
+        quantity="end_face_mean_ux",
+        unit="mm",
+        solver="calculix",
+        source_sha256=_SOURCE,
+        topology_digest=_TOPOLOGY,
+        region_contract_digest=_REGIONS,
+        runs=[_run(20.0, 0.0047), _run(10.0, 0.0047).model_copy(update=update)],
+        stabilization_tolerance=0.01,
+        quality_threshold=0.3,
+        reference=0.0047,
+        reference_tolerance=0.01,
+    )
+    assert report.status == "failed"
+    assert any(reason in failure for failure in report.failure_reasons)
+
+
+def test_region_displacement_uses_every_selected_node_once() -> None:
+    field = {
+        "location": "node",
+        "unit": "mm",
+        "components": ["ux", "uy", "uz"],
+        "values": {"1": [-2, 1, 0], "2": [4, 0, 0], "3": [30, 2, 0]},
+    }
+    assert mean_nodal_ux(field, [1, 2]) == 1.0
+    with pytest.raises(ValueError, match="节点 4"):
+        mean_nodal_ux(field, [1, 4])
+    with pytest.raises(ValueError, match="重复标签"):
+        mean_nodal_ux(field, [1, 1, 2])
+    with pytest.raises(ValueError, match="节点 2"):
+        mean_nodal_ux({**field, "values": {"1": [-2, 1, 0], "2": [4, float("nan"), 0]}}, [1, 2])
+    with pytest.raises(ValueError, match="单位为 mm"):
+        mean_nodal_ux({**field, "unit": "m"}, [1, 2])
 
 
 def test_local_size_field_digest_is_order_independent() -> None:

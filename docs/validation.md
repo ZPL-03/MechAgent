@@ -76,6 +76,8 @@ python scripts/studio_http_smoke.py --output-dir "$evidence/studio-http"
 
 CI 的 `studio_browser` 和 `studio_http` 分别归档浏览器与 HTTP 证据。实际求解、worker 取消、超时、重启和持久化由真实算例及运行层集成测试验收。
 
+Studio 的结构化、CAD 和 S3 求解验收使用独立作业库。提交或等待失败时，脚本请求取消库中尚未结束的作业。作业全部进入终态且 SQLite 写入完成后，根目录的 `manifest.json` 记录验收结果和产物摘要。任何作业状态或数据库写入无法确认时，脚本返回失败，`diagnostics/manifest.json` 仅覆盖诊断报告。
+
 C3D10 网格外面检查使用厚壁圆筒扇段的 INP 和 CalculiX FRD 最终解帧，浏览器回放内嵌场景，核对三种视图、节点与单元数量及应力图例。证据位于 `cad-quadratic-contract/studio-viewport/manifest.json`。可设置 `MECHAGENT_STUDIO_VIEWPORT_RESULT` 为该作业结果 JSON 路径，再运行浏览器检查。
 
 多步视口验收使用同一异材 C3D10 组合块的两套原生档案。恢复独立作业库后，通过带权限的 HTTP 下载逐帧核对 1067 个节点的位移分量，并在 Chromium 中从服务器记录打开两项作业。CalculiX 同时核对节点 `Sxx`；Abaqus `S` 仍位于积分点。两端使用各自的三个解帧，Abaqus 另保留三个初始帧。位移模量最大值如下，单位为 mm：
@@ -545,13 +547,16 @@ python scripts/run_cad_mesh_convergence.py --generate-box --calculix $ccx --outp
 python scripts/run_cad_mesh_convergence.py --generate-box --calculix $ccx --output-dir "$evidence/cad-local-reference" --seed-size 20 --seed-size 10 --local-size-field root:4:12 --stabilization-tolerance 0.02 --reference 0.0047619048 --reference-tolerance 0.03
 ```
 
-实心块及贯穿圆孔实体通过 STEP 回读、区域面片映射、C3D4 质量检查和实际求解。收敛检查要求源几何、拓扑、区域及局部尺寸约定保持一致，并分别核对末两档网格变化和参考误差。实体块参考位移为 `pL/E`，其中 `p=10 MPa`、`L=100 mm`、`E=210000 MPa`。表中结果来自各收敛目录的 `convergence.json`：
+各档单元数须随网格加密严格递增。CAD 位移算例还核对每档网格文件的 SHA-256，重复网格判为失败。导入的 CAD 源文件随算例归档，各档使用同一份几何、拓扑、区域及局部尺寸约定。
+
+实体块的评价量是端面全体节点在全局 x 方向的位移算术平均值，单位为 mm。节点标签重复、缺少位移或分量无效时，该档失败。收敛报告分别核对末两档平均值的相对变化和末档对参考值的误差。实体块参考位移为 `pL/E`，其中 `p=10 MPa`、`L=100 mm`、`E=210000 MPa`。
 
 | 案例 | 网格尺寸（mm） | 末档节点/单元 | 末两档相对变化 | 末档参考误差 | 状态 |
 | --- | --- | ---: | ---: | ---: | --- |
 | TC-01 梁 | 40、20、10、5 | 201/200 | 0.002014% | 0.1031% | 通过 |
 | CAD 实体块 | 20、10、5 | 1222/4866 | 0.4306% | 1.3726% | 通过 |
 | CAD 实体块，根部局部加密 | 20、10 | 453/1423 | 0.009543% | 1.3323% | 通过 |
+| CAD 实体块，粗网格 | 200、199 | 30/64 | 0.0000433% | 3.0232% | 失败：两档均为 64 个单元，参考误差超过 3% |
 
 贯穿孔报告可用 `--generate-hole-box` 评估网格稳定性；未提供独立参考值时，收敛结论为 `unverified`。复杂装配和不同网格器的质量指标需要分别验收。
 
@@ -817,6 +822,29 @@ foreach ($backend in 'calculix', 'abaqus') {
 结论适用于该案例、两组相邻网格、指定点集和求解帧。逐点取值、差值和容差见 `round-cylinder/sampled-{calculix,abaqus}/convergence.json`；两个比较清单均通过严格校验。
 
 共节点异材实体使用 `--generate-material-partition --element-type C3D10 --seed-size 2.4`，其余工具选项与[共节点材料分区](#verify-cad-material-partition)相同。网格含 1,067 个节点、504 个单元和 65 个界面共用节点。满载端面位移的解析值为 0.00171429 mm；全节点最大位移误差在 CalculiX 和 Abaqus 上分别为 4.97×10⁻⁹ mm 和 5.73×10⁻¹¹ mm。两端三个求解步的反力、分区应力、内能、原生积分点及共同点对照通过。清单位于 `cad-quadratic-contract/material-partition/manifest.json`。
+
+### 分区应变能的跨网格校核 {#verify-partition-energy}
+
+[串联异材实体](#verify-cad-material-partition)各段的单轴解析应变能为 `Vσ²/(2E)`。CalculiX 2.23 使用 1.8 mm 的 C3D4 网格，Abaqus/Standard 2023 使用 2.4 mm 的 C3D10 网格。两份 INP 均按分析步核对了节点载荷。两方向的场传递分别覆盖满载、半载和卸载帧，分区积分采用 2×10⁻⁶ N·mm 的绝对容差和 10⁻⁶ 的相对容差。
+
+| 分区体积（mm³） | 弹性模量（MPa） | 每帧积分点数（CalculiX / Abaqus） | 满载解析应变能（N·mm） | 半载解析应变能（N·mm） |
+| ---: | ---: | ---: | ---: | ---: |
+| 300 | 210,000 | 384 / 1,136 | 0.0714285714 | 0.0178571429 |
+| 200 | 70,000 | 318 / 880 | 0.1428571429 | 0.0357142857 |
+
+两个方向各分区的积分点覆盖均为 100%。传递前后的最大分区能量差为 2.78×10⁻¹⁷ N·mm。三种积分与解析值之间的最大绝对误差为 1.14×10⁻⁸ N·mm。该算例的能量密度在每个材料分区内为常数，界面两侧取值不同。
+
+使用[混合单元算例命令](#verify-mixed-tetrahedra)生成 `material-partition` 后，运行以下命令。报告中各积分与覆盖数的定义见[分区校核](solver_mesh.md#cad-mesh-field-transfer)。
+
+```powershell
+$caseDir = "$mixed/material-partition"
+foreach ($source in 'calculix', 'abaqus') {
+    $target = if ($source -eq 'calculix') { 'abaqus' } else { 'calculix' }
+    python scripts/compare_backends.py transfer --source-manifest "$caseDir/manifest.json" --source-backend $source --target-manifest "$caseDir/manifest.json" --target-backend $target --displacement-tolerances "$caseDir/displacement-tolerances.json" --element-tolerances "$caseDir/element-tolerances.json" --energy-tolerance 2e-6 1e-6 --output-dir "$mixed/$source-to-$target"
+}
+```
+
+同一命令对[厚壁圆筒粗网格](#verify-mixed-tetrahedra)的归档使用 `--summary-only` 复算。两个方向的目标积分点均全部配对。满载时，CalculiX → Abaqus 的映射能量比源积分低 0.001891 N·mm（0.0988%），Abaqus → CalculiX 高 0.002082 N·mm（0.1080%）。半载时能量差降为满载的四分之一。两个方向的带载帧均超出上述分区容差，卸载帧通过。曲面离散体积在两侧分别为 6361.58 和 6361.73 mm³。
 
 ### C3D4 与 C3D10 共同点比较 {#verify-mixed-tetrahedra}
 

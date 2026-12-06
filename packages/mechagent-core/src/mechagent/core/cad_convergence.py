@@ -16,6 +16,7 @@ from mechagent.core.compare import (
     SampledElementTolerance,
     compare_backend_step_fields,
 )
+from mechagent.core.convergence import mesh_refinement_failures
 from mechagent.core.field_sampling import CommonPointPlan
 
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -157,7 +158,7 @@ def evaluate_cad_mesh_convergence(
 
     previous: float | None = None
     normalized: list[CADMeshConvergenceRun] = []
-    failures: list[str] = []
+    failures = mesh_refinement_failures((run.element_count, run.mesh_sha256) for run in runs)
     for index, run in enumerate(runs, start=1):
         if run.source_sha256 != source_sha256:
             failures.append(f"运行 {index} 的源文件摘要不一致。")

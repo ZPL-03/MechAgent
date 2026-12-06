@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -164,6 +166,41 @@ def test_cleanup_removes_common_cache_files_and_dry_run_is_non_destructive(
     assert not upload_fragment.exists()
 
 
+def test_preview_includes_empty_output_and_preserves_raw_knowledge(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(clean_artifacts, "REPO_ROOT", tmp_path)
+    raw = tmp_path / "knowledge/raw"
+    raw.mkdir(parents=True)
+    output = tmp_path / "output"
+    browser = output / "playwright"
+    browser.mkdir(parents=True)
+    assert clean_artifacts.main(["--dry-run"]) == 0
+    assert capsys.readouterr().out.splitlines() == [str(browser), str(output)]
+    assert browser.is_dir()
+    assert clean_artifacts.main([]) == 0
+    assert raw.is_dir() and not output.exists()
+
+
+@pytest.mark.parametrize("marker", ["pyvenv.cfg", "conda-meta/history"])
+def test_cleanup_keeps_installed_environment_in_a_build_directory(
+    tmp_path: Path, monkeypatch: MonkeyPatch, marker: str
+) -> None:
+    monkeypatch.setattr(clean_artifacts, "REPO_ROOT", tmp_path)
+    environment = tmp_path / "build/python-env"
+    metadata = environment / marker
+    metadata.parent.mkdir(parents=True)
+    metadata.touch()
+    packaged = environment / "Lib/site-packages/example/dist/reference.dat"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_bytes(b"package data")
+    cache = tmp_path / "build/.pytest_cache"
+    cache.mkdir()
+    assert clean_artifacts.main(["--include-runs"]) == 0
+    assert packaged.read_bytes() == b"package data" and metadata.exists()
+    assert not cache.exists()
+
+
 def test_cleanup_reports_failed_target_and_deleted_count(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,
@@ -266,6 +303,50 @@ def test_default_cleanup_preserves_studio_evidence_under_dist(
 
     assert clean_artifacts.main(["--include-runs"]) == 0
     assert not dist.exists()
+
+
+def test_runs_cleanup_preserves_terminal_studio_database_and_objects(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(clean_artifacts, "REPO_ROOT", tmp_path)
+    output = tmp_path / "mechagent_output"
+    runtime = output / ".studio"
+    config = tmp_path / "studio.json"
+    config.write_text("{}", encoding="utf-8")
+    store = JobStore(runtime / "jobs.sqlite3")
+    job_id = store.submit("finished", False, config, max_queued=1)["job_id"]
+    store.cancel(job_id)
+    result = runtime / "objects" / "result.dat"
+    result.parent.mkdir(exist_ok=True)
+    result.write_bytes(b"stored result")
+    history = output / "archived-run"
+    history.mkdir()
+    (history / "result.dat").write_bytes(b"run result")
+    assert clean_artifacts.main(["--include-runs", "--dry-run"]) == 0
+    assert capsys.readouterr().out.splitlines() == [str(history)]
+    assert clean_artifacts.main(["--include-runs"]) == 0
+    assert not history.exists()
+    assert store.get(job_id)["status"] == "cancelled"
+    assert result.read_bytes() == b"stored result"
+    assert clean_artifacts.main(["--include-runs", "--include-studio-runtime"]) == 0
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("status", [None, "unknown"])
+def test_explicit_cleanup_requires_a_known_terminal_state(
+    tmp_path: Path, monkeypatch: MonkeyPatch, status: str | None
+) -> None:
+    monkeypatch.setattr(clean_artifacts, "REPO_ROOT", tmp_path)
+    runtime = tmp_path / "mechagent_output" / ".studio"
+    runtime.mkdir(parents=True)
+    database = runtime / "jobs.sqlite3"
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("CREATE TABLE jobs(status TEXT)")
+        db.execute("INSERT INTO jobs VALUES (?)", (status,))
+        db.commit()
+    with pytest.raises(RuntimeError, match="非终态"):
+        clean_artifacts.main(["--include-studio-runtime"])
+    assert database.is_file()
 
 
 def test_cleanup_preserves_tracked_files(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:

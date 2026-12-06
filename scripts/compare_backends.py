@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, cast, get_args
 
@@ -133,7 +134,17 @@ def _transfer_main(argv: list[str]) -> int:
         parser.add_argument(f"--{side}-backend", choices=("calculix", "abaqus"), required=True)
     parser.add_argument("--displacement-tolerances", type=Path, required=True)
     parser.add_argument("--element-tolerances", type=Path, required=True)
+    parser.add_argument(
+        "--energy-tolerance",
+        type=float,
+        nargs=2,
+        metavar=("ABS_N_MM", "REL"),
+        help="逐分区校核源场在两套网格上的应变能积分，给出绝对容差（N·mm）和相对容差。",
+    )
     parser.add_argument("--quality-threshold", type=float, default=0.3)
+    parser.add_argument(
+        "--summary-only", action="store_true", help="只保存汇总报告和清单，省略逐点文件。"
+    )
     parser.add_argument(
         "--boundary-distance-mm",
         type=float,
@@ -145,6 +156,13 @@ def _transfer_main(argv: list[str]) -> int:
         parser.error("--quality-threshold 必须在 (0, 1] 内。")
     if args.boundary_distance_mm is not None and not 0.0 < args.boundary_distance_mm < math.inf:
         parser.error("--boundary-distance-mm 必须为有限正数。")
+    energy = None
+    if args.energy_tolerance is not None:
+        try:
+            absolute, relative = args.energy_tolerance
+            energy = FieldErrorTolerance(absolute=absolute, relative=relative)
+        except ValidationError:
+            parser.error("--energy-tolerance 的绝对和相对容差必须是有限非负数。")
     try:
         prepare_run_directory(args.output_dir)
     except (OSError, ValueError) as exc:
@@ -168,10 +186,15 @@ def _transfer_main(argv: list[str]) -> int:
             args.target_manifest, args.target_backend, args.quality_threshold
         )
         details["target"] = target.summary
-        with atomic_text(args.output_dir / "samples.jsonl") as stream:
+        with (
+            nullcontext(None)
+            if args.summary_only
+            else atomic_text(args.output_dir / "samples.jsonl")
+        ) as stream:
 
             def emit(sample: MeshTransferSample) -> None:
                 nonlocal samples
+                assert stream is not None
                 stream.write(
                     json.dumps(sample, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
                 )
@@ -186,11 +209,14 @@ def _transfer_main(argv: list[str]) -> int:
                 source_mesh=source.mesh,
                 target_mesh=target.mesh,
                 boundary_distance_mm=args.boundary_distance_mm,
-                emit=emit,
+                energy_tolerance=energy,
+                emit=None if args.summary_only else emit,
             )
         atomic_json(args.output_dir / "transfer.json", report.model_dump(mode="json"))
         status = report.status
-        details.update(report="transfer.json", samples="samples.jsonl", sample_count=samples)
+        details["report"] = "transfer.json"
+        if not args.summary_only:
+            details.update(samples="samples.jsonl", sample_count=samples)
     except (OSError, ValueError, TypeError, KeyError, SolverError, ArithmeticError) as exc:
         status = "failed"
         details["error"] = str(exc)
