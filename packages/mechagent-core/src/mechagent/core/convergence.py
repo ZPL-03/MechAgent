@@ -32,9 +32,9 @@ class ConvergencePoint(BaseModel):
 class MeshConvergenceReport(BaseModel):
     """单个案例的网格收敛判定。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    schema_version: int = Field(default=1, frozen=True)
+    schema_version: int = Field(default=1, ge=1, le=1, strict=True, frozen=True)
     case_id: str = Field(min_length=1)
     quantity: str = Field(min_length=1)
     unit: str = Field(min_length=1)
@@ -47,8 +47,6 @@ class MeshConvergenceReport(BaseModel):
 
     @model_validator(mode="after")
     def _validate_report(self) -> "MeshConvergenceReport":
-        if self.reference is not None and not math.isfinite(self.reference):
-            raise ValueError("收敛报告 reference 必须是有限数值。")
         if self.reference_tolerance is not None and self.reference is None:
             raise ValueError("设置 reference_tolerance 时必须提供 reference。")
         sizes = [point.seed_size for point in self.points]

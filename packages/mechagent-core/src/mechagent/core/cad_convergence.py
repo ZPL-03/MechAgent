@@ -61,9 +61,9 @@ class CADMeshConvergenceRun(BaseModel):
 class CADMeshConvergenceReport(BaseModel):
     """同一 CAD 来源和区域契约下的网格独立性判定。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
 
-    schema_version: int = Field(default=1, frozen=True)
+    schema_version: int = Field(default=1, ge=1, le=1, strict=True, frozen=True)
     case_id: str = Field(min_length=1)
     quantity: str = Field(min_length=1)
     unit: str = Field(min_length=1)
@@ -82,8 +82,6 @@ class CADMeshConvergenceReport(BaseModel):
 
     @model_validator(mode="after")
     def _validate_report(self) -> "CADMeshConvergenceReport":
-        if self.reference is not None and not math.isfinite(self.reference):
-            raise ValueError("CAD 收敛报告 reference 必须是有限数值。")
         if self.reference_tolerance is not None and self.reference is None:
             raise ValueError("设置 reference_tolerance 时必须提供 reference。")
         sizes = [run.seed_size for run in self.runs]
@@ -168,6 +166,13 @@ def evaluate_cad_mesh_convergence(
             failures.append(f"运行 {index} 的区域契约摘要不一致。")
         if run.local_size_field_digest != local_size_field_digest:
             failures.append(f"运行 {index} 的局部尺寸场契约摘要不一致。")
+        if run.quality_metric != runs[0].quality_metric:
+            failures.append(
+                f"运行 {index} 的质量指标 {run.quality_metric} 与首档 "
+                f"{runs[0].quality_metric} 不一致。"
+            )
+        if run.region_node_counts.keys() != runs[0].region_node_counts.keys():
+            failures.append(f"运行 {index} 的网格区域名称与首档不一致。")
         if run.quality_threshold != quality_threshold:
             failures.append(f"运行 {index} 的质量阈值不一致。")
         if not run.solver_success:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -57,16 +58,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reference-tolerance", type=float)
     args = parser.parse_args(argv)
     seeds = tuple(args.seed_size or _DEFAULT_SEEDS[args.case_id])
-    if len(seeds) < 2 or any(seed <= 0 for seed in seeds):
-        parser.error("至少需要两个正的 --seed-size。")
+    if len(seeds) < 2 or any(not math.isfinite(seed) or seed <= 0 for seed in seeds):
+        parser.error("至少需要两个有限正数 --seed-size。")
     if any(left <= right for left, right in zip(seeds, seeds[1:], strict=False)):
         parser.error("--seed-size 必须按从粗到细严格递减。")
     if args.output_dir.exists():
         parser.error(f"输出目录已存在，拒绝覆盖: {args.output_dir}")
-    if args.stabilization_tolerance <= 0:
-        parser.error("--stabilization-tolerance 必须为正数。")
-    if args.reference_tolerance is not None and args.reference_tolerance < 0:
-        parser.error("--reference-tolerance 必须为非负数。")
+    if not math.isfinite(args.stabilization_tolerance) or args.stabilization_tolerance <= 0:
+        parser.error("--stabilization-tolerance 必须为有限正数。")
+    if args.reference_tolerance is not None and (
+        not math.isfinite(args.reference_tolerance) or args.reference_tolerance < 0
+    ):
+        parser.error("--reference-tolerance 必须为有限非负数。")
 
     args.output_dir.mkdir(parents=True)
     values: list[tuple[float, float, int, int]] = []

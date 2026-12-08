@@ -547,7 +547,7 @@ python scripts/run_cad_mesh_convergence.py --generate-box --calculix $ccx --outp
 python scripts/run_cad_mesh_convergence.py --generate-box --calculix $ccx --output-dir "$evidence/cad-local-reference" --seed-size 20 --seed-size 10 --local-size-field root:4:12 --stabilization-tolerance 0.02 --reference 0.0047619048 --reference-tolerance 0.03
 ```
 
-各档单元数须随网格加密严格递增。CAD 位移算例还核对每档网格文件的 SHA-256，重复网格判为失败。导入的 CAD 源文件随算例归档，各档使用同一份几何、拓扑、区域及局部尺寸约定。
+各档单元数须随网格加密严格递增。CAD 位移算例核对各档网格文件的 SHA-256，重复网格判为失败。各档使用相同的质量指标、阈值和区域名称，区域内的节点数可随加密变化。导入的 CAD 源文件随算例归档，各档共用几何、拓扑、区域及局部尺寸约定。
 
 实体块的评价量是端面全体节点在全局 x 方向的位移算术平均值，单位为 mm。节点标签重复、缺少位移或分量无效时，该档失败。收敛报告分别核对末两档平均值的相对变化和末档对参考值的误差。实体块参考位移为 `pL/E`，其中 `p=10 MPa`、`L=100 mm`、`E=210000 MPa`。
 

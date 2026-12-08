@@ -74,6 +74,51 @@ def test_cad_convergence_passes_with_reference_and_quality() -> None:
     assert report.failure_reasons == []
 
 
+def test_cad_convergence_rejects_quality_metric_and_region_drift() -> None:
+    runs = [
+        _run(20.0, 0.0045),
+        _run(10.0, 0.0047).model_copy(
+            update={"quality_metric": "scaled_jacobian", "region_node_counts": {"root": 8}}
+        ),
+    ]
+    report = evaluate_cad_mesh_convergence(
+        case_id="CAD-BOX",
+        quantity="end_face_mean_ux",
+        unit="mm",
+        solver="calculix",
+        source_sha256=_SOURCE,
+        topology_digest=_TOPOLOGY,
+        region_contract_digest=_REGIONS,
+        runs=runs,
+        stabilization_tolerance=0.1,
+        quality_threshold=0.3,
+        reference=0.0047,
+        reference_tolerance=0.1,
+    )
+    assert report.status == "failed"
+    assert any("质量指标" in reason for reason in report.failure_reasons)
+    assert any("区域名称" in reason for reason in report.failure_reasons)
+
+
+def test_cad_convergence_rejects_unknown_schema_version() -> None:
+    report = evaluate_cad_mesh_convergence(
+        case_id="CAD-BOX",
+        quantity="end_face_mean_ux",
+        unit="mm",
+        solver="calculix",
+        source_sha256=_SOURCE,
+        topology_digest=_TOPOLOGY,
+        region_contract_digest=_REGIONS,
+        runs=[_run(20.0, 0.0045), _run(10.0, 0.0047)],
+        stabilization_tolerance=0.1,
+        quality_threshold=0.3,
+    )
+    payload = report.model_dump(mode="json")
+    assert type(report).model_validate(payload) == report
+    with pytest.raises(ValueError, match="schema_version"):
+        type(report).model_validate(payload | {"schema_version": 99})
+
+
 def test_cad_convergence_rejects_identity_drift() -> None:
     with pytest.raises(ValueError, match="同一源文件、拓扑摘要和区域契约"):
         evaluate_cad_mesh_convergence(

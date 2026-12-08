@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+from scripts.run_mesh_convergence import main as run_mesh_convergence
 
 from mechagent.core.convergence import evaluate_mesh_convergence
 
@@ -58,3 +61,36 @@ def test_matching_reference_with_unchanged_element_count_fails() -> None:
     )
     assert report.status == "failed"
     assert "单元数" in report.failure_reasons[0]
+
+
+def test_mesh_convergence_rejects_unknown_schema_version() -> None:
+    report = evaluate_mesh_convergence(
+        case_id="TC-01",
+        quantity="tip_deflection",
+        unit="mm",
+        values=[(40.0, 14.0, 10, 9), (20.0, 14.8, 20, 19)],
+        stabilization_tolerance=0.1,
+    )
+    payload = report.model_dump(mode="json")
+    assert type(report).model_validate(payload) == report
+    with pytest.raises(ValueError, match="schema_version"):
+        type(report).model_validate(payload | {"schema_version": 99})
+
+
+@pytest.mark.parametrize(
+    "invalid_args",
+    [
+        ["--seed-size", "nan", "--seed-size", "5"],
+        ["--seed-size", "inf", "--seed-size", "5"],
+        ["--stabilization-tolerance", "inf"],
+        ["--reference-tolerance", "nan"],
+    ],
+)
+def test_mesh_convergence_cli_rejects_nonfinite_input_before_run(
+    tmp_path: Path, invalid_args: list[str]
+) -> None:
+    output = tmp_path / "convergence"
+    with pytest.raises(SystemExit) as exc:
+        run_mesh_convergence(["--calculix", "unused", "--output-dir", str(output), *invalid_args])
+    assert exc.value.code == 2
+    assert not output.exists()
